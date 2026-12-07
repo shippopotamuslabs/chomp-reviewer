@@ -343,7 +343,7 @@ jobs:
             fallback "PR-Agent skipped: no .pr_agent.toml in the caller repo."
             exit 0
           fi
-          MODEL="${FORGE_MODEL:-openrouter/meta/muse-spark-1.3-contributor}"
+          MODEL="${FORGE_MODEL:-openrouter/meta/muse-ember-1.1:free}"
           if ! ( python3 -m venv /tmp/pr-agent-venv \
               && /tmp/pr-agent-venv/bin/pip install -q "pr-agent[github]==${{ inputs.pr_agent_version }}" \
               && CONFIG__MODEL="$MODEL" \

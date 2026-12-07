@@ -184,7 +184,7 @@ def run_1x(work, env, diff_rel="mr.diff"):
             return {"error": f"pr-agent install failed: {proc.stderr}"}, 0.0
     total = 0.0
     model = os.environ.get("FORGE_MODEL",
-                           "openrouter/meta/muse-spark-1.3-contributor")
+                           "openrouter/meta/muse-ember-1.1:free")
     penv = dict(env, CONFIG__MODEL=model,
                 OPENROUTER__KEY=env["OPENROUTER_API_KEY"],
                 CONFIG__CUSTOM_MODEL_MAX_TOKENS="1000000")

@@ -383,7 +383,7 @@ class GetModelTest(unittest.TestCase):
         # optional input; unset means set-but-empty in the step env.
         with mock.patch.dict(os.environ, {"FORGE_MODEL": ""}, clear=True):
             self.assertEqual(openrouter_client.get_model(),
-                             "meta/muse-spark-1.3-contributor")
+                             "meta/muse-ember-1.1:free")
 
     def test_prefix_stripped(self):
         with mock.patch.dict(os.environ,

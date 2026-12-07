@@ -415,7 +415,7 @@ fn build_invocation(
 /// model credential it receives), so every value must route through
 /// litellm's OpenRouter provider — a passed-through `anthropic/...`
 /// would make litellm try Anthropic with no key. This reproduces the
-/// 1.x precedent exactly (`openrouter/meta/muse-spark-1.3-contributor`)
+/// 1.x precedent exactly (`openrouter/meta/muse-ember-1.1:free`)
 /// and round-trips it.
 fn resolve_pr_agent_model(raw: Option<String>) -> String {
     let resolved = match raw {
