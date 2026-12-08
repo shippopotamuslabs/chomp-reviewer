@@ -11,7 +11,7 @@ Usage:
 
 Environment:
     OPENROUTER_API_KEY: API key for OpenRouter
-    FORGE_MODEL: model to use (default: openrouter/meta/muse-spark-1.3-contributor)
+    FORGE_MODEL: model to use (default: openrouter/meta/muse-ember-1.1:free)
     FORGE_PLATFORM: "github" or "gitlab" (default: github under GitHub
         Actions, gitlab otherwise)
     GitLab: PR_AGENT_GITLAB_TOKEN, CI_API_V4_URL, CI_PROJECT_ID

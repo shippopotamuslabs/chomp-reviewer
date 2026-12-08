@@ -8,7 +8,7 @@ Usage:
 
 Environment:
     OPENROUTER_API_KEY: API key for OpenRouter
-    FORGE_MODEL: model to use (default: openrouter/meta/muse-spark-1.3-contributor)
+    FORGE_MODEL: model to use (default: openrouter/meta/muse-ember-1.1:free)
 """
 import argparse
 import json

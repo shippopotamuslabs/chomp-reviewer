@@ -37,7 +37,7 @@ report attaches to FRG-29.
 1. Create the scratch repo from `proof/scratch/` and push it.
 2. `cargo build --release` in `agent/`.
 3. Confirm the spend: default model is Spark
-   (`openrouter/meta/muse-spark-1.3-contributor` unless `FORGE_MODEL`
+   (`openrouter/meta/muse-ember-1.1:free` unless `FORGE_MODEL`
    overrides); 8 small-diff cases, single-digit dollars at Spark
    rates — confirm before running anything bigger.
 4. `python3 proof/run_proof.py --run --chomp agent/target/release/chomp`

@@ -15,7 +15,7 @@
 #   PR_AGENT_GITLAB_TOKEN:  GitLab token with `api` scope (diff fetch + posting reviews)
 #
 # Optional CI variables:
-#   FORGE_MODEL:            Model ID (default: openrouter/meta/muse-spark-1.3-contributor)
+#   FORGE_MODEL:            Model ID (default: openrouter/meta/muse-ember-1.1:free)
 #   FORGE_REF:              forge-reviewer ref to download scripts from (default: v1.0.0)
 #   FORGE_ENABLED:          Set to "true" to enable (default: "false")
 #
@@ -24,7 +24,7 @@
 
 variables:
   FORGE_ENABLED: "false"
-  FORGE_MODEL: "openrouter/meta/muse-spark-1.3-contributor"
+  FORGE_MODEL: "openrouter/meta/muse-ember-1.1:free"
   FORGE_REF: "v1.0.0"
   FORGE_PROJECT_ID: "86730853"
 
@@ -118,7 +118,7 @@ chomp:review:
       # Run in plain-diff mode (silent producer, no GitLab posting).
       # PR-Agent uses dynaconf: OPENROUTER__KEY (double underscore) maps to [openrouter].key.
       # OPENROUTER_API_KEY alone is NOT picked up, causing fallback to GPT-5/dummy_token.
-      CONFIG__MODEL="${FORGE_MODEL:-openrouter/meta/muse-spark-1.3-contributor}" \
+      CONFIG__MODEL="${FORGE_MODEL:-openrouter/meta/muse-ember-1.1:free}" \
       OPENROUTER__KEY="${OPENROUTER_API_KEY}" \
       CONFIG__CUSTOM_MODEL_MAX_TOKENS="1000000" \
       /tmp/pr-agent-venv/bin/python -m pr_agent.cli --diff-file=mr.diff --output=pr-agent-findings.md review || { echo "ERROR: PR-Agent failed."; exit 1; }

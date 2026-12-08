@@ -1,5 +1,13 @@
 # Changelog
 
+## v2.3.0 (2026-12-08)
+
+Change: the default review model is now Muse Ember 1.1 (`meta/muse-ember-1.1:free` on OpenRouter), replacing Muse Spark 1.3 Contributor (CHOMP-80). Ember 1.1 scores higher on the Artificial Analysis Intelligence Index (41 vs 37) and the Coding Agent Index (46), and its list pricing ($0.07 input / $0.002 cached / $0.35 output per 1M tokens, flat at all prompt lengths) lands similar-to-cheaper than Contributor Spark ($0.10 / $0.002 / $0.20) on Chomp's input-heavy sessions. Leaving the Contributor tier also ends Meta training on review prompts and diffs. `FORGE_MODEL` and the workflow `model` input override the default exactly as before.
+
+The default names the launch `:free` variant because OpenRouter serves no paid Ember 1.1 endpoint yet; the free promotion runs until 2026-12-15. Expect a follow-up release naming the paid slug when it lands.
+
+Consumer action: bump both pins to v2.3.0 together.
+
 ## v2.2.0 (2026-11-06)
 
 Feature: the reusable workflow refuses oversized PRs deterministically (CHOMP-61). A new `max_diff_lines` workflow input (default 2000) caps the diff Chomp will review, in changed lines (additions + deletions) measured on the fetched diff. A PR over the limit gets the consolidated review posted with a single size verdict — its changed-line and file counts against the limit, and an instruction to break it up — and the chomp-review job fails with that verdict as the reason. No producers run and nothing reaches synthesis, where an oversized diff previously died with a context-compaction failure and posted nothing (stratum PR #96, 13,419 changed lines, 2026-11-06). PRs at or under the limit review exactly as before, and verify-mode re-pushes skip the gate.

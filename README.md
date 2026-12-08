@@ -48,7 +48,7 @@ Thermos is the pair of LLM review lenses, `.forge/thermos.py` plus two prompt fi
 - `thermos-correctness.md` for the correctness and security lens
 - `thermos-structure.md` for the structure and maintainability lens
 
-Each lens sends the pull request diff to an OpenRouter chat model and gets back a JSON array of findings. Every finding carries a file, a line range, a severity (Critical, High, Medium, Low), a category, a title, a description, evidence, fix focus areas, and a recommended fix. The shared client in `.forge/openrouter_client.py` calls the model at temperature 0.1 with a 16,000 token response cap. The model comes from `FORGE_MODEL` and defaults to `meta/muse-spark-1.3-contributor` on OpenRouter.
+Each lens sends the pull request diff to an OpenRouter chat model and gets back a JSON array of findings. Every finding carries a file, a line range, a severity (Critical, High, Medium, Low), a category, a title, a description, evidence, fix focus areas, and a recommended fix. The shared client in `.forge/openrouter_client.py` calls the model at temperature 0.1 with a 16,000 token response cap. The model comes from `FORGE_MODEL` and defaults to `meta/muse-ember-1.1:free` on OpenRouter.
 
 The lenses read the diff. CI mode skips fetching full changed-file contents, so a finding rests on the diff and the context inside it.
 
@@ -112,7 +112,7 @@ Set these secrets on the consuming project:
 | `CHOMP_APP_PRIVATE_KEY` | Yes | Private key of your Chomp GitHub App. (The pre-rename name `FORGE_APP_PRIVATE_KEY` is still accepted.) The workflow mints a short-lived token from it, and your app's identity posts the reviews. |
 | `LINEAR_API_KEY` | No | Chomp's ticket step fetches linked Linear issues with it and forwards it to the PR-Agent producer step. Absence changes nothing: GitHub-issue linking still works, Linear tickets just are not fetched. |
 
-The reusable workflow also takes a `model` input for the review model. Default: `openrouter/meta/muse-spark-1.3-contributor`. The `openrouter/` prefix comes off before direct API calls.
+The reusable workflow also takes a `model` input for the review model. Default: `openrouter/meta/muse-ember-1.1:free`. The `openrouter/` prefix comes off before direct API calls.
 
 The project also needs a `.pr_agent.toml` at its root with review guidance for PR-Agent. The review step fails when the file is missing.
 
@@ -156,7 +156,7 @@ Every adopter-visible setting on the 2.0 path, defaults verified against the shi
 | Setting | Shipped default | Set by | Meaning |
 |---------|----------------|--------|---------|
 | `forge_agent` | `off` | workflow input | `off`: 1.x behavior. `on`: 2.0 runs and posts. `shadow`: 2.0 runs, 1.x posts, 2.0 findings + decision log upload as artifacts. |
-| `model` | `openrouter/meta/muse-spark-1.3-contributor` | workflow input (empty = default) | Review model for every 2.0 session and for PR-Agent. The `openrouter/` prefix is stripped before direct API calls. Per-lens model overrides are not implemented. |
+| `model` | `openrouter/meta/muse-ember-1.1:free` | workflow input (empty = default) | Review model for every 2.0 session and for PR-Agent. The `openrouter/` prefix is stripped before direct API calls. Per-lens model overrides are not implemented. |
 | `pr_agent_version` | `0.49.0` | workflow input | PR-Agent version installed unmodified from PyPI. |
 | `max_diff_lines` | `2000` | workflow input | Largest PR diff Chomp will review, in changed lines (additions + deletions). A bigger PR gets the consolidated review posted with a single size verdict and the review job fails; no producers run. |
 | `forge_ref` | `main` | caller (pinned per repo) | Forge ref the workflow checks out and builds `chomp` from. For 2.0 it must contain the Rust host. |
