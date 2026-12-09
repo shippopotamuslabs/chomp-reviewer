@@ -265,6 +265,28 @@ class FilingTest(unittest.TestCase):
         self.assertEqual(priorities, {1, 4})
 
 
+class QueryShapeTest(unittest.TestCase):
+    def test_team_filter_variables_are_id_type(self):
+        # Regression (CHOMP-86 drill): Linear's team filter expects
+        # ID for $teamId; String! is rejected with HTTP 400
+        # GRAPHQL_VALIDATION_FAILED in position expecting type "ID".
+        fake = FakeLinear()
+        queries = []
+
+        def recording(query, variables):
+            queries.append(query)
+            return fake(query, variables)
+
+        client = linear_filer.LinearClient("test-key",
+                                           request_fn=recording)
+        linear_filer.file_findings(FINDINGS, META, client, "ENC")
+        team_queries = [q for q in queries if "$teamId" in q]
+        self.assertTrue(team_queries)
+        for q in team_queries:
+            self.assertIn("$teamId: ID!", q)
+            self.assertNotIn("$teamId: String!", q)
+
+
 class MainTest(unittest.TestCase):
     def _write_inputs(self, directory, findings):
         findings_path = os.path.join(directory, "chomp-findings.json")

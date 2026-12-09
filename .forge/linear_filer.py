@@ -304,7 +304,7 @@ class LinearClient:
     def find_by_fingerprint(self, team_id, token):
         """Any-state ticket in the team carrying this fingerprint."""
         data = self.graphql(
-            "query($teamId: String!, $token: String!) { "
+            "query($teamId: ID!, $token: String!) { "
             "issues(filter: {team: {id: {eq: $teamId}}, "
             "description: {contains: $token}}, first: 50) "
             "{ nodes { id identifier url title description } } }",
@@ -321,7 +321,7 @@ class LinearClient:
         if not m:
             return None
         data = self.graphql(
-            "query($num: Float!, $teamId: String!) { "
+            "query($num: Float!, $teamId: ID!) { "
             "issues(filter: {number: {eq: $num}, "
             "team: {id: {eq: $teamId}}}, first: 1) "
             "{ nodes { id identifier } } }",
