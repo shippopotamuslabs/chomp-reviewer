@@ -84,6 +84,28 @@ class RangeReviewWorkflowTest(unittest.TestCase):
         self.assertIn("--out-findings chomp-findings.json", text)
         self.assertIn("/commit/${HEAD_SHA}", text)
 
+    def test_filer_job_wiring(self):
+        text = _read()
+        # linear_team input + optional LINEAR_API_KEY secret.
+        self.assertIn("      linear_team:\n", text)
+        self.assertIn("      LINEAR_API_KEY:\n        required: false\n", text)
+        # file-tickets job: gated on team + review success, needs review.
+        self.assertIn("  file-tickets:\n", text)
+        self.assertIn("    needs: review\n", text)
+        self.assertIn(
+            "    if: inputs.linear_team != '' && needs.review.result == 'success'\n",
+            text)
+        # Downloads the review artifact and runs the stdlib filer
+        # with the team from inputs (never hard-coded).
+        self.assertIn("          name: chomp-range-review\n", text)
+        self.assertIn("python3 .forge/linear_filer.py", text)
+        self.assertIn('--team "$LINEAR_TEAM"', text)
+        self.assertIn("LINEAR_TEAM: ${{ inputs.linear_team }}", text)
+        self.assertIn("          name: chomp-range-filer-summary\n", text)
+        # No team is hard-coded anywhere in the workflow.
+        for team in ("ENC", "Enclave"):
+            self.assertNotIn("linear_team: " + team, text)
+
     def test_findings_artifact_uploaded(self):
         text = _read()
         self.assertIn("          name: chomp-range-review\n", text)

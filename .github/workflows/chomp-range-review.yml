@@ -21,6 +21,17 @@ name: Chomp Range Review
 #         OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
 #         CHOMP_APP_PRIVATE_KEY: ${{ secrets.CHOMP_APP_PRIVATE_KEY }}
 #
+# Optional filing (CHOMP-86): pass `linear_team` (the consumer
+# repo's Linear team key, name, or id) and the LINEAR_API_KEY
+# secret, and a second job files one Linear ticket per finding
+# from the artifact, at severity-mapped priority, deduped by
+# fingerprint. Without `linear_team` the workflow is
+# artifact-only, exactly as above.
+#
+#         linear_team: <your-team-key>
+#         ...
+#         LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
+#
 # Pass secrets explicitly, never `secrets: inherit`.
 #
 # What runs (same pipeline as chomp-review with the agent on):
@@ -85,12 +96,18 @@ on:
         description: "Largest filtered range diff Chomp will review, in changed lines; an over-cap range emits one synthetic Critical finding (CHOMP-61)"
         type: string
         default: "2000"
+      linear_team:
+        description: "Consumer Linear team key/name/id for the finding-to-ticket filer job (empty = artifact only, no filing)"
+        type: string
+        default: ""
     secrets:
       OPENROUTER_API_KEY:
         required: true
       CHOMP_APP_PRIVATE_KEY:
         required: false
       FORGE_APP_PRIVATE_KEY:
+        required: false
+      LINEAR_API_KEY:
         required: false
 
 jobs:
@@ -235,5 +252,88 @@ jobs:
             forge/chomp-findings.json
             forge/chomp-decisions.json
             forge/chomp-range.json
+          if-no-files-found: ignore
+          retention-days: 30
+
+  file-tickets:
+    name: chomp-range-file-tickets
+    needs: review
+    # Filing is opt-in per caller: only when a Linear team is named
+    # and the review job succeeded. A failed filer step fails this
+    # job loudly; it never touches the landing or main, and a
+    # re-run is safe because of fingerprint dedup.
+    if: inputs.linear_team != '' && needs.review.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    # Same per-repo serialized group as the review job: filings for
+    # overlapping ranges cannot race the dedup search.
+    concurrency:
+      group: chomp-range-review-${{ github.repository }}
+      cancel-in-progress: false
+      queue: max
+    steps:
+      - name: Resolve inputs
+        id: cfg
+        env:
+          CHOMP_REF: ${{ inputs.chomp_ref }}
+          FORGE_REF: ${{ inputs.forge_ref }}
+          CHOMP_APP_ID: ${{ inputs.chomp_app_id }}
+          FORGE_APP_ID: ${{ inputs.forge_app_id }}
+        run: |
+          {
+            echo "ref=${FORGE_REF:-$CHOMP_REF}"
+            echo "app_id=${CHOMP_APP_ID:-$FORGE_APP_ID}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Mint Chomp app token
+        id: app-token
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: ${{ steps.cfg.outputs.app_id }}
+          private-key: ${{ secrets.CHOMP_APP_PRIVATE_KEY || secrets.FORGE_APP_PRIVATE_KEY }}
+          repositories: |
+            ${{ github.event.repository.name }}
+            chomp-reviewer
+
+      - name: Check out Chomp scripts
+        uses: actions/checkout@v4
+        with:
+          repository: shippopotamuslabs/chomp-reviewer
+          ref: ${{ steps.cfg.outputs.ref }}
+          path: forge
+          token: ${{ steps.app-token.outputs.token }}
+
+      - name: Download range review artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: chomp-range-review
+          path: range-artifact
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: File findings as Linear tickets
+        working-directory: forge
+        env:
+          LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
+          LINEAR_TEAM: ${{ inputs.linear_team }}
+        run: |
+          python3 .forge/linear_filer.py \
+            --findings ../range-artifact/chomp-findings.json \
+            --range-meta ../range-artifact/chomp-range.json \
+            --team "$LINEAR_TEAM" \
+            --out-json ../range-filer-summary.json
+          cat ../range-filer-summary.json
+
+      - name: Upload filer summary
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: chomp-range-filer-summary
+          path: range-filer-summary.json
           if-no-files-found: ignore
           retention-days: 30
