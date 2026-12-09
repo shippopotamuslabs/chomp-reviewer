@@ -4,6 +4,8 @@
 
 Feature: range-review mode (CHOMP-85). New reusable workflow `.github/workflows/chomp-range-review.yml` callable from a consumer's push-to-main CI runs the normal Chomp review (agent producers + synthesis) over a pushed range, filtered to direct landings: non-merge commits on the first-parent chain, with merge commits and the PR branches they brought in excluded (`.forge/range_review.py`). Output is the findings artifact only (`chomp-range-review` run artifact: `chomp-findings.json`, `chomp-decisions.json`, plus a `chomp-range.json` metadata sidecar with per-commit digest surface context); nothing is posted to GitHub. A merge-only range succeeds with zero findings. The CHOMP-61 size rule (default 2000 changed lines) applies to the filtered range; an over-cap range emits exactly one synthetic Critical finding ("range too large to review") instead of skipping silently.
 
+Feature: finding-to-ticket filer (CHOMP-86). When a caller passes the `linear_team` input and `LINEAR_API_KEY` secret, a second job in the same workflow files one Linear ticket per finding (`.forge/linear_filer.py`, stdlib only) in that team at severity-mapped priority (Critical to Urgent, High to High, Medium to Medium, Low to Low), deduped by a fingerprint marker (landing SHA + file + check/rule) searched in any state before creating, with the finding verbatim, landing commit, range, and per-commit digest surface context in the body, and the landed ticket linked as related when the landing commit names one. The summary is uploaded as the `chomp-range-filer-summary` artifact.
+
 Consumer action: none required yet. The Enclave caller switch to range review lands separately (ENC-532); the digest mode (v2.4.0) stays live until then.
 
 ## v2.4.0 (2026-12-09)
