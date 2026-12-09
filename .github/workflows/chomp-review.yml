@@ -453,6 +453,21 @@ jobs:
             forge/chomp-decisions.json
           if-no-files-found: ignore
 
+      - name: Upload Chomp decision log
+        # Every mode (CHOMP-81): the decision log carries the
+        # per-producer stage records — completed, stood down, or
+        # failed, with finding counts and timings — which are the
+        # troubleshooting evidence when a review's summary is in
+        # question. Verify-mode and 1.x runs never produce the file;
+        # ignore covers their absence. Shadow mode additionally
+        # bundles it into the forge-agent-shadow artifact above.
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: chomp-decisions
+          path: forge/chomp-decisions.json
+          if-no-files-found: ignore
+
       - name: Upload Chomp run record
         if: always()
         uses: actions/upload-artifact@v4

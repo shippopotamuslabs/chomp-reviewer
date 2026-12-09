@@ -192,6 +192,21 @@ class ForgeReviewWorkflowTest(unittest.TestCase):
         self.assertIn("forge/chomp-findings.json", upload)
         self.assertIn("forge/chomp-decisions.json", upload)
 
+    def test_decision_log_uploaded_on_every_run(self):
+        """CHOMP-81: the decision log's per-producer stage records are
+        the troubleshooting evidence for a review, so they upload on
+        every run — not only in shadow mode. Runs that never produce
+        the file (verify mode, 1.x) are covered by ignore."""
+        steps = dict(_steps(_read(WORKFLOW)))
+        upload = steps["Upload Chomp decision log"]
+        self.assertIn("if: always()", upload)
+        if_line = next(l for l in upload.splitlines() if "if:" in l)
+        self.assertNotIn("shadow", if_line,
+                         "the upload must not be gated to shadow mode")
+        self.assertIn("name: chomp-decisions", upload)
+        self.assertIn("forge/chomp-decisions.json", upload)
+        self.assertIn("if-no-files-found: ignore", upload)
+
     def test_marker_steps_pass_env_pr_number_to_both_lookups(self):
         # Regression (v2.1.1): the dual-marker inline snippets once passed
         # a bare `number` variable to the legacy-marker lookup; it only

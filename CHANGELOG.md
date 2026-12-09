@@ -1,5 +1,11 @@
 # Changelog
 
+## v2.3.1 (2026-12-08)
+
+Feature: the reusable workflow now uploads the Chomp decision log (`chomp-decisions.json`) as a run artifact on every run, not only in shadow mode (CHOMP-81). The log carries the per-producer stage records — completed, stood down, or failed, with finding counts and timings — plus the synthesis entries, which are the troubleshooting evidence when a review's summary is in question (Enclave PR #79 posted a zero-finding summary whose wording suggested no producer had supplied findings, and no kept record could settle which producers actually ran). Verify-mode and 1.x runs never produce the file; the upload ignores its absence.
+
+Consumer action: bump both pins to v2.3.1 together to pick up the artifact.
+
 ## v2.3.0 (2026-12-08)
 
 Change: the default review model is now Muse Ember 1.1 (`meta/muse-ember-1.1:free` on OpenRouter), replacing Muse Spark 1.3 Contributor (CHOMP-80). Ember 1.1 scores higher on the Artificial Analysis Intelligence Index (41 vs 37) and the Coding Agent Index (46), and its list pricing ($0.07 input / $0.002 cached / $0.35 output per 1M tokens, flat at all prompt lengths) lands similar-to-cheaper than Contributor Spark ($0.10 / $0.002 / $0.20) on Chomp's input-heavy sessions. Leaving the Contributor tier also ends Meta training on review prompts and diffs. `FORGE_MODEL` and the workflow `model` input override the default exactly as before.
