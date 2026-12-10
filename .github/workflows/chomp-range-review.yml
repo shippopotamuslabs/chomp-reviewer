@@ -1,0 +1,239 @@
+name: Chomp Range Review
+
+# Reusable workflow: post-merge review of a pushed range of direct
+# (Tier 0/1) landings (CHOMP-85). Callers trigger it from CI on
+# push to their default branch and pass the pushed range:
+#
+#   name: Chomp Range Review
+#   on:
+#     push:
+#       branches: [main]
+#   permissions:
+#     contents: read
+#   jobs:
+#     chomp-range-review:
+#       uses: shippopotamuslabs/chomp-reviewer/.github/workflows/chomp-range-review.yml@<tag>
+#       with:
+#         chomp_ref: <tag>
+#         base: ${{ github.event.before }}
+#         head: ${{ github.sha }}
+#       secrets:
+#         OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+#         CHOMP_APP_PRIVATE_KEY: ${{ secrets.CHOMP_APP_PRIVATE_KEY }}
+#
+# Pass secrets explicitly, never `secrets: inherit`.
+#
+# What runs (same pipeline as chomp-review with the agent on):
+# the caller repo is checked out at head with full history, the
+# range is filtered to direct landings (non-merge commits on the
+# first-parent chain; merge commits and the PR branches they
+# brought in already passed blocking Tier 2 review and are
+# excluded), and the filtered diff feeds the normal producers
+# plus synthesis. Output is the findings artifact only
+# (chomp-findings.json / chomp-decisions.json in the
+# chomp-range-review run artifact, plus the chomp-range.json
+# metadata sidecar). This workflow posts nothing to GitHub: no
+# issue or PR comment and no check run on any PR.
+#
+# An empty filtered range (a merge-only push) succeeds with zero
+# findings. A filtered range over max_diff_lines (the CHOMP-61
+# rule, default 2000) skips the producers and emits exactly one
+# synthetic Critical finding instead of silently skipping review.
+#
+# The 2.0 PR-Agent producer normally runs against a real PR URL
+# through the GitHub provider; a direct landing has no PR, so the
+# head commit URL is passed and that producer records its
+# stand-down in the decision log while the diff-consuming lenses
+# and synthesis run as usual.
+
+on:
+  workflow_call:
+    inputs:
+      base:
+        description: "Range base sha/ref (exclusive); required"
+        type: string
+        required: true
+      head:
+        description: "Range head sha/ref (inclusive; empty = caller head)"
+        type: string
+        default: ""
+      chomp_ref:
+        description: "chomp-reviewer ref (tag/SHA) to take the scripts from"
+        type: string
+        default: "v2.5.0"
+      forge_ref:
+        description: "Legacy alias of chomp_ref"
+        type: string
+        default: ""
+      chomp_app_id:
+        description: "GitHub App ID for the Chomp identity (empty = default)"
+        type: string
+        default: ""
+      forge_app_id:
+        description: "Legacy alias of chomp_app_id"
+        type: string
+        default: "5455197"
+      model:
+        description: "OpenRouter model ID (empty = Chomp default)"
+        type: string
+        default: ""
+      pr_agent_version:
+        description: "Pinned PR-Agent version (installed unmodified from PyPI)"
+        type: string
+        default: "0.49.0"
+      max_diff_lines:
+        description: "Largest filtered range diff Chomp will review, in changed lines; an over-cap range emits one synthetic Critical finding (CHOMP-61)"
+        type: string
+        default: "2000"
+    secrets:
+      OPENROUTER_API_KEY:
+        required: true
+      CHOMP_APP_PRIVATE_KEY:
+        required: false
+      FORGE_APP_PRIVATE_KEY:
+        required: false
+
+jobs:
+  review:
+    name: chomp-range-review
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    # Serialized per caller repo, FIFO, never cancel mid-run: the
+    # same discipline as chomp-review, so overlapping pushes queue
+    # instead of racing the findings artifact.
+    concurrency:
+      group: chomp-range-review-${{ github.repository }}
+      cancel-in-progress: false
+      queue: max
+    steps:
+      - name: Check required secrets
+        env:
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          APP_PRIVATE_KEY: ${{ secrets.CHOMP_APP_PRIVATE_KEY || secrets.FORGE_APP_PRIVATE_KEY }}
+        run: |
+          missing=""
+          [ -z "$OPENROUTER_API_KEY" ] && missing="$missing OPENROUTER_API_KEY"
+          [ -z "$APP_PRIVATE_KEY" ] && missing="$missing CHOMP_APP_PRIVATE_KEY (or legacy FORGE_APP_PRIVATE_KEY)"
+          if [ -n "$missing" ]; then
+            echo "::error::Missing required Chomp secret(s) in the caller repo:$missing"
+            exit 1
+          fi
+          echo "Required Chomp secrets are present."
+
+      - name: Resolve inputs
+        id: cfg
+        env:
+          CHOMP_REF: ${{ inputs.chomp_ref }}
+          FORGE_REF: ${{ inputs.forge_ref }}
+          CHOMP_APP_ID: ${{ inputs.chomp_app_id }}
+          FORGE_APP_ID: ${{ inputs.forge_app_id }}
+          HEAD_INPUT: ${{ inputs.head }}
+        run: |
+          {
+            echo "ref=${FORGE_REF:-$CHOMP_REF}"
+            echo "app_id=${CHOMP_APP_ID:-$FORGE_APP_ID}"
+            echo "head=${HEAD_INPUT:-$GITHUB_SHA}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Mint Chomp app token
+        id: app-token
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: ${{ steps.cfg.outputs.app_id }}
+          private-key: ${{ secrets.CHOMP_APP_PRIVATE_KEY || secrets.FORGE_APP_PRIVATE_KEY }}
+          repositories: |
+            ${{ github.event.repository.name }}
+            chomp-reviewer
+
+      - name: Check out the caller repo (full history for the range)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.cfg.outputs.head }}
+          fetch-depth: 0
+          path: repo
+
+      - name: Check out Chomp scripts
+        uses: actions/checkout@v4
+        with:
+          repository: shippopotamuslabs/chomp-reviewer
+          ref: ${{ steps.cfg.outputs.ref }}
+          path: forge
+          token: ${{ steps.app-token.outputs.token }}
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Prepare the filtered range
+        id: range
+        working-directory: forge
+        env:
+          RANGE_BASE: ${{ inputs.base }}
+          RANGE_HEAD: ${{ steps.cfg.outputs.head }}
+          MAX_DIFF_LINES: ${{ inputs.max_diff_lines }}
+        run: |
+          python3 .forge/range_review.py --repo ../repo \
+            --base "$RANGE_BASE" --head "$RANGE_HEAD" \
+            --diff-out mr.diff --meta-out chomp-range.json \
+            --findings-out chomp-findings.json \
+            --max-lines "$MAX_DIFF_LINES"
+          cat chomp-range.json
+
+      - name: Install Rust toolchain
+        if: steps.range.outputs.has_direct == 'yes' && steps.range.outputs.over_cap != 'yes'
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Restore chomp build cache
+        if: steps.range.outputs.has_direct == 'yes' && steps.range.outputs.over_cap != 'yes'
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "forge/agent -> target"
+
+      - name: Build chomp (release)
+        if: steps.range.outputs.has_direct == 'yes' && steps.range.outputs.over_cap != 'yes'
+        working-directory: forge/agent
+        run: cargo build --release
+
+      - name: Chomp review (2.0 producers + synthesis)
+        # Same invocation as chomp-review with the agent on, over
+        # the filtered range diff. There is no PR to point the
+        # PR-Agent adapter at, so the head commit URL stands in:
+        # that producer records its stand-down in the decision log
+        # and the diff-consuming lenses and synthesis proceed. The
+        # base ref resolves in the full-history checkout (the
+        # range base sha), so no targeted fetch is needed.
+        if: steps.range.outputs.has_direct == 'yes' && steps.range.outputs.over_cap != 'yes'
+        working-directory: forge
+        env:
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          FORGE_MODEL: ${{ inputs.model }}
+          GITHUB__USER_TOKEN: ${{ steps.app-token.outputs.token }}
+          FORGE_PR_AGENT_PYTHON: /tmp/pr-agent-venv/bin/python
+        run: |
+          BASE_SHA="$(python3 -c "import json; print(json.load(open('chomp-range.json'))['base'])")"
+          HEAD_SHA="$(python3 -c "import json; print(json.load(open('chomp-range.json'))['head'])")"
+          python3 -m venv /tmp/pr-agent-venv
+          /tmp/pr-agent-venv/bin/pip install -q "pr-agent[github]==${{ inputs.pr_agent_version }}"
+          ./agent/target/release/chomp review \
+            --repo ../repo \
+            --diff mr.diff \
+            --base-ref "$BASE_SHA" \
+            --pr-url "https://github.com/${GITHUB_REPOSITORY}/commit/${HEAD_SHA}" \
+            --out-findings chomp-findings.json \
+            --out-decisions chomp-decisions.json \
+            --out-pr-agent chomp-pr-agent.md
+
+      - name: Upload range review artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: chomp-range-review
+          path: |
+            forge/chomp-findings.json
+            forge/chomp-decisions.json
+            forge/chomp-range.json
+          if-no-files-found: ignore
+          retention-days: 30
