@@ -1,0 +1,151 @@
+name: Chomp Digest
+
+# Reusable workflow: post-merge behavioral digest over a range of
+# landed commits (CHOMP-82). Callers trigger it on push to their
+# default branch or on a schedule and pass the range to digest:
+#
+#   name: Chomp Digest
+#   on:
+#     push:
+#       branches: [main]
+#     schedule:
+#       - cron: "0 13 * * 1"
+#   permissions:
+#     contents: read
+#     issues: write
+#   jobs:
+#     digest:
+#       uses: shippopotamuslabs/chomp-reviewer/.github/workflows/chomp-digest.yml@<tag>
+#       with:
+#         chomp_ref: <tag>
+#         base: ${{ github.event.before }}
+#         tracking_issue: "42"
+#       secrets:
+#         CHOMP_APP_PRIVATE_KEY: ${{ secrets.CHOMP_APP_PRIVATE_KEY }}
+#
+# Pass secrets explicitly, never `secrets: inherit`. The digest is
+# deterministic (no producers run): exported symbols, state surfaces,
+# persistence/rules surfaces, re-recorded goldens, and a
+# deterministic 7% audit sample of the landings in range. It posts
+# to (or updates) the `chomp:digest` comment on the tracking issue,
+# reusing the consolidated-review marker machinery, and uploads
+# digest.md as a run artifact either way.
+
+on:
+  workflow_call:
+    inputs:
+      chomp_ref:
+        description: "chomp-reviewer ref (tag/SHA) to take the scripts from"
+        type: string
+        default: "v2.3.1"
+      forge_ref:
+        description: "Legacy alias of chomp_ref"
+        type: string
+        default: ""
+      chomp_app_id:
+        description: "GitHub App ID for the Chomp identity (empty = default)"
+        type: string
+        default: ""
+      forge_app_id:
+        description: "Legacy alias of chomp_app_id"
+        type: string
+        default: "5455197"
+      base:
+        description: "Range base sha/ref (exclusive); required"
+        type: string
+        required: true
+      head:
+        description: "Range head sha/ref (inclusive)"
+        type: string
+        default: ""
+      tracking_issue:
+        description: "Issue number to post/update the digest comment on (empty = artifact only)"
+        type: string
+        default: ""
+    secrets:
+      CHOMP_APP_PRIVATE_KEY:
+        required: false
+      FORGE_APP_PRIVATE_KEY:
+        required: false
+
+jobs:
+  digest:
+    name: chomp-digest
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - name: Resolve inputs
+        id: cfg
+        env:
+          CHOMP_REF: ${{ inputs.chomp_ref }}
+          FORGE_REF: ${{ inputs.forge_ref }}
+          HEAD_INPUT: ${{ inputs.head }}
+        run: |
+          {
+            echo "ref=${FORGE_REF:-$CHOMP_REF}"
+            echo "head=${HEAD_INPUT:-$GITHUB_SHA}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Mint Chomp app token
+        id: app-token
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: ${{ inputs.chomp_app_id || inputs.forge_app_id }}
+          private-key: ${{ secrets.CHOMP_APP_PRIVATE_KEY || secrets.FORGE_APP_PRIVATE_KEY }}
+          repositories: |
+            ${{ github.event.repository.name }}
+            chomp-reviewer
+
+      - name: Check out the caller repo (full history for the range)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.cfg.outputs.head }}
+          fetch-depth: 0
+          path: repo
+
+      - name: Check out Chomp scripts
+        uses: actions/checkout@v4
+        with:
+          repository: shippopotamuslabs/chomp-reviewer
+          ref: ${{ steps.cfg.outputs.ref }}
+          path: forge
+          token: ${{ steps.app-token.outputs.token }}
+
+      - name: Build the digest
+        working-directory: forge
+        env:
+          DIGEST_BASE: ${{ inputs.base }}
+          DIGEST_HEAD: ${{ steps.cfg.outputs.head }}
+        run: |
+          python3 .forge/digest.py --repo ../repo \
+            --base "$DIGEST_BASE" --head "$DIGEST_HEAD" \
+            --out ../digest.md
+          cat ../digest.md
+
+      - name: Post or update the tracking-issue digest comment
+        if: inputs.tracking_issue != ''
+        working-directory: forge
+        env:
+          GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}
+          TRACKING_ISSUE: ${{ inputs.tracking_issue }}
+          DIGEST_BASE: ${{ inputs.base }}
+          DIGEST_HEAD: ${{ steps.cfg.outputs.head }}
+        run: |
+          python3 - <<'PY'
+          import os, sys
+          sys.path.insert(0, ".forge")
+          import digest
+          body = open("../digest.md", encoding="utf-8").read()
+          digest.post_digest(int(os.environ["TRACKING_ISSUE"]), body)
+          PY
+
+      - name: Upload digest artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: chomp-digest
+          path: digest.md
+          if-no-files-found: error
+          retention-days: 30
