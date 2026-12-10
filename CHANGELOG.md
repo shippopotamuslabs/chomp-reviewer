@@ -1,5 +1,11 @@
 # Changelog
 
+## v2.5.0 (2026-12-10)
+
+Feature: range-review mode (CHOMP-85). New reusable workflow `.github/workflows/chomp-range-review.yml` callable from a consumer's push-to-main CI runs the normal Chomp review (agent producers + synthesis) over a pushed range, filtered to direct landings: non-merge commits on the first-parent chain, with merge commits and the PR branches they brought in excluded (`.forge/range_review.py`). Output is the findings artifact only (`chomp-range-review` run artifact: `chomp-findings.json`, `chomp-decisions.json`, plus a `chomp-range.json` metadata sidecar with per-commit digest surface context); nothing is posted to GitHub. A merge-only range succeeds with zero findings. The CHOMP-61 size rule (default 2000 changed lines) applies to the filtered range; an over-cap range emits exactly one synthetic Critical finding ("range too large to review") instead of skipping silently.
+
+Consumer action: none required yet. The Enclave caller switch to range review lands separately (ENC-532); the digest mode (v2.4.0) stays live until then.
+
 ## v2.4.0 (2026-12-09)
 
 Feature: digest mode (CHOMP-82). New reusable workflow `.github/workflows/chomp-digest.yml` triggered by callers on push/schedule digests a range of landed commits deterministically via `.forge/digest.py`: landed commits, exported symbols changed, state surfaces touched, persistence/rules surfaces, goldens re-recorded, and a deterministic 7% audit sample (hash-ranked by head sha). Posts to or updates the `chomp:digest` comment on a tracking issue through the consolidated-review marker machinery (`find_marker_comment` / update / post), and uploads `digest.md` as an artifact. No change to pull_request review/verification behavior.
