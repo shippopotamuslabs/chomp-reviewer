@@ -312,6 +312,79 @@ const MAX_FILE_CONTENT_CHARS: usize = 32_000;
 /// before its first model call (CHOMP-89).
 const MAX_CHANGED_CONTENT_CHARS: usize = 320_000;
 
+/// Per-file cap on one file's section of the diff embedded in the
+/// opening context, in characters. A section longer than the cap is
+/// cut at a line boundary and the note under it names the cut; the
+/// changed-file contents below and the session's `read_file` tool
+/// carry the rest.
+const MAX_DIFF_SECTION_CHARS: usize = 32_000;
+
+/// Total cap on the diff embedded in the opening context, in
+/// characters, shared across every file section. Sections past the
+/// budget keep their `diff --git` header and get an omission note
+/// instead of hunks. CHOMP-89 capped the changed-file contents but
+/// left the diff whole, so a single landing whose diff alone passed
+/// the session ceiling still killed every lens before its first
+/// model call (CHOMP-90).
+const MAX_DIFF_CHARS: usize = 320_000;
+
+/// Split a unified diff into its per-file sections: each section
+/// starts at a `diff --git ` line and runs to the next one. Any text
+/// before the first header (a combined-diff preamble, say) is its
+/// own leading section.
+fn split_diff_sections(diff_text: &str) -> Vec<&str> {
+    let mut starts = vec![0usize];
+    let mut offset = 0usize;
+    for line in diff_text.split_inclusive('\n') {
+        if offset > 0 && line.starts_with("diff --git ") {
+            starts.push(offset);
+        }
+        offset += line.len();
+    }
+    starts.push(diff_text.len());
+    starts
+        .windows(2)
+        .map(|pair| &diff_text[pair[0]..pair[1]])
+        .filter(|section| !section.is_empty())
+        .collect()
+}
+
+/// The diff as it rides in the opening context: each file section
+/// under the per-section cap, the sections together under the total
+/// budget, every cut or omission noted where it happens.
+fn bounded_diff(diff_text: &str) -> String {
+    let mut out = String::new();
+    let mut diff_budget = MAX_DIFF_CHARS;
+    for section in split_diff_sections(diff_text) {
+        let header_end = section
+            .find('\n')
+            .map(|index| index + 1)
+            .unwrap_or(section.len());
+        let (header, body) = section.split_at(header_end);
+        if diff_budget == 0 {
+            out.push_str(header);
+            out.push_str("(diff omitted: the opening-context diff budget is spent on earlier files; the changed-file contents below cover this change and the read_file tool can fetch the file)\n");
+            continue;
+        }
+        let cap = MAX_DIFF_SECTION_CHARS.min(diff_budget);
+        let (text, truncated) = truncate_contents(body, cap);
+        diff_budget -= text.chars().count();
+        out.push_str(header);
+        out.push_str(text);
+        if truncated {
+            if !text.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push_str(&format!(
+                "(diff truncated by the opening-context size budget: {} of {} characters of this file's diff shown; the changed-file contents below and the read_file tool carry the rest)\n",
+                text.chars().count(),
+                body.chars().count(),
+            ));
+        }
+    }
+    out
+}
+
 /// Cut `contents` to at most `cap` characters, ending the cut at a
 /// line boundary so the executor's line-number prefixes stay
 /// coherent. Returns the text to embed and whether a cut happened.
@@ -336,7 +409,9 @@ fn truncate_contents(contents: &str, cap: usize) -> (&str, bool) {
 /// channel (see the module docs for why). File contents ride under
 /// the size budget above: a large change truncates or omits
 /// contents, with a note saying so, and the diff plus the session's
-/// tools carry what the budget left out.
+/// tools carry what the budget left out. The diff rides under its
+/// own budget (`bounded_diff`): a large change truncates or omits
+/// diff sections the same way.
 fn assemble_opening_context(
     snapshot: &Snapshot,
     diff_text: &str,
@@ -345,8 +420,9 @@ fn assemble_opening_context(
 ) -> String {
     let mut out = String::new();
     out.push_str("# Pull request diff\n\n```diff\n");
-    out.push_str(diff_text);
-    if !diff_text.ends_with('\n') {
+    let bounded = bounded_diff(diff_text);
+    out.push_str(&bounded);
+    if !bounded.ends_with('\n') {
         out.push('\n');
     }
     out.push_str("```\n\n# Changed files (full contents at the head commit)\n");
@@ -969,6 +1045,121 @@ mod tests {
             opening.len() <= MAX_CHANGED_CONTENT_CHARS + 32_000,
             "the opening context stays bounded (got {} chars)",
             opening.len()
+        );
+    }
+
+    #[test]
+    fn opening_context_bounds_a_diff_that_alone_exceeds_the_ceiling() {
+        // CHOMP-90: one file, every line rewritten, so the diff alone
+        // is larger than the whole opening-context budget. The diff
+        // section is cut at the per-section cap, the note names the
+        // cut, and the assembled opening stays bounded even though
+        // the changed-file contents ride under their own budget.
+        let fixture = RepoFixture::new("cap-diff");
+        fixture.write("AGENTS.md", "# Fixture repo notes\n");
+        let mut before = String::new();
+        let mut after = String::new();
+        for line in 1..=4_500 {
+            if line == 10 {
+                before.push_str("// DIFF_MARKER_EARLY before the change\n");
+                after.push_str("// DIFF_MARKER_EARLY after the change\n");
+            } else if line == 4_490 {
+                before.push_str("// DIFF_MARKER_LATE before the change\n");
+                after.push_str("// DIFF_MARKER_LATE after the change\n");
+            } else {
+                before.push_str(&format!("// churn line {line} before padding padding\n"));
+                after.push_str(&format!("// churn line {line} after padding padding\n"));
+            }
+        }
+        fixture.write("src/churn.rs", &before);
+        fixture.commit_all("base");
+        fixture.write("src/churn.rs", &after);
+        fixture.write_diff();
+        let snapshot = fixture.snapshot();
+        let executor = executor_for(&snapshot);
+
+        let raw_diff = fixture.diff_text();
+        assert!(
+            raw_diff.len() > MAX_DIFF_CHARS,
+            "the fixture diff alone exceeds the diff budget (got {} chars)",
+            raw_diff.len()
+        );
+
+        let opening = assemble_opening_context(&snapshot, &raw_diff, &absent_contract(), &executor);
+
+        assert!(
+            opening.contains("DIFF_MARKER_EARLY"),
+            "the head of the diff is in the opening context"
+        );
+        assert!(
+            !opening.contains("DIFF_MARKER_LATE"),
+            "the tail of an oversized diff stays out of the opening context"
+        );
+        assert!(
+            opening.contains("diff truncated by the opening-context size budget"),
+            "the diff truncation is noted in the context"
+        );
+        assert!(
+            opening.len() <= MAX_DIFF_CHARS + MAX_CHANGED_CONTENT_CHARS + 32_000,
+            "the opening context stays bounded (got {} chars)",
+            opening.len()
+        );
+    }
+
+    #[test]
+    fn opening_context_omits_diff_sections_past_the_diff_budget() {
+        // CHOMP-90: many files whose diff sections together run
+        // past the total diff budget. Later sections keep their
+        // header and get the omission note instead of hunks.
+        let fixture = RepoFixture::new("cap-diff-total");
+        fixture.write("AGENTS.md", "# Fixture repo notes\n");
+        let mut paths = Vec::new();
+        for file in 1..=18 {
+            let mut before = String::new();
+            let mut after = String::new();
+            for line in 1..=600 {
+                if line == 300 {
+                    before.push_str(&format!("// DIFF_MARKER_FILE_{file} before padding\n"));
+                    after.push_str(&format!("// DIFF_MARKER_FILE_{file} after padding\n"));
+                } else {
+                    before.push_str(&format!("// file {file} churn line {line} before pad\n"));
+                    after.push_str(&format!("// file {file} churn line {line} after pad\n"));
+                }
+            }
+            let path = format!("src/churn{file:02}.rs");
+            fixture.write(&path, &before);
+            paths.push((path, after));
+        }
+        fixture.commit_all("base");
+        for (path, after) in &paths {
+            fixture.write(path, after);
+        }
+        fixture.write_diff();
+        let snapshot = fixture.snapshot();
+        let executor = executor_for(&snapshot);
+
+        let opening = assemble_opening_context(
+            &snapshot,
+            &fixture.diff_text(),
+            &absent_contract(),
+            &executor,
+        );
+
+        assert!(
+            opening.contains("DIFF_MARKER_FILE_1"),
+            "early files still get their diff hunks"
+        );
+        assert!(
+            opening.contains("diff omitted: the opening-context diff budget is spent"),
+            "files past the diff budget get the omission note"
+        );
+        assert!(
+            opening.contains("src/churn18.rs"),
+            "an omitted file's diff header still names the file"
+        );
+        assert!(
+            !opening.contains("DIFF_MARKER_FILE_18"),
+            "the last file's diff hunks stay out once the budget is spent"
         );
     }
 
