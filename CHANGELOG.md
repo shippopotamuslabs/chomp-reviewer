@@ -1,5 +1,11 @@
 # Changelog
 
+## v2.4.0 (2026-12-09)
+
+Feature: digest mode (CHOMP-82). New reusable workflow `.github/workflows/chomp-digest.yml` triggered by callers on push/schedule digests a range of landed commits deterministically via `.forge/digest.py`: landed commits, exported symbols changed, state surfaces touched, persistence/rules surfaces, goldens re-recorded, and a deterministic 7% audit sample (hash-ranked by head sha). Posts to or updates the `chomp:digest` comment on a tracking issue through the consolidated-review marker machinery (`find_marker_comment` / update / post), and uploads `digest.md` as an artifact. No change to pull_request review/verification behavior.
+
+Consumer action: bump both pins to v2.4.0 together, then add a digest caller (example in the workflow header) if you want the post-merge position.
+
 ## v2.3.1 (2026-12-08)
 
 Feature: the reusable workflow now uploads the Chomp decision log (`chomp-decisions.json`) as a run artifact on every run, not only in shadow mode (CHOMP-81). The log carries the per-producer stage records — completed, stood down, or failed, with finding counts and timings — plus the synthesis entries, which are the troubleshooting evidence when a review's summary is in question (Enclave PR #79 posted a zero-finding summary whose wording suggested no producer had supplied findings, and no kept record could settle which producers actually ran). Verify-mode and 1.x runs never produce the file; the upload ignores its absence.
