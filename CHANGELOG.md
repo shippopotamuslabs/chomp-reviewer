@@ -1,5 +1,13 @@
 # Changelog
 
+## v2.5.1 (2026-12-11)
+
+Fix: reviews no longer fail outright on many-file changes (CHOMP-89). The lens opening context embedded the full contents of every changed file with no size bound, so a change touching enough or large enough files pushed the assembled prompt past the session engine's prompt ceiling and every lens failed before its first model call; the run died with `all review producers failed` and produced no review. Five Enclave landings lost their range reviews this way on 2026-12-10/11. File contents in the opening context now ride under a size budget (32,000 characters per file, 320,000 across the change) with truncation and omission notes recorded in the context; the diff and the session's `read_file` tool carry the rest.
+
+Fix: a failed producer's recorded reason now prints to stderr as the run collects it, and the all-producers-failed error carries each stage's failure mode and reason. The job log shows the underlying error (provider status and body, timeout, compaction failure) directly; before, it showed only the mode label and the reason sat in the decision-log artifact.
+
+Consumer action: bump both pins to v2.5.1 together.
+
 ## v2.5.0 (2026-12-10)
 
 Feature: range-review mode (CHOMP-85). New reusable workflow `.github/workflows/chomp-range-review.yml` callable from a consumer's push-to-main CI runs the normal Chomp review (agent producers + synthesis) over a pushed range, filtered to direct landings: non-merge commits on the first-parent chain, with merge commits and the PR branches they brought in excluded (`.forge/range_review.py`). Output is the findings artifact only (`chomp-range-review` run artifact: `chomp-findings.json`, `chomp-decisions.json`, plus a `chomp-range.json` metadata sidecar with per-commit digest surface context); nothing is posted to GitHub. A merge-only range succeeds with zero findings. The CHOMP-61 size rule (default 2000 changed lines) applies to the filtered range; an over-cap range emits exactly one synthetic Critical finding ("range too large to review") instead of skipping silently.
