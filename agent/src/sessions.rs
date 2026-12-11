@@ -296,10 +296,47 @@ pub(crate) fn system_prompt(prompt: &str) -> String {
     body.trim_start().to_string()
 }
 
+/// Per-file cap on the full contents embedded in the opening
+/// context, in characters. A file longer than the cap is cut at a
+/// line boundary and the note under it names the cut; the session's
+/// `read_file` tool carries the rest on demand.
+const MAX_FILE_CONTENT_CHARS: usize = 32_000;
+
+/// Total cap on the changed-file contents embedded in the opening
+/// context, in characters, shared across every changed file. Files
+/// past the budget get a header and an omission note instead of
+/// contents. The caps keep the assembled prompt inside the session
+/// context window on changes of any size: the opening context used
+/// to embed every changed file whole, so a many-file change pushed
+/// the prompt past the engine's hard ceiling and every lens failed
+/// before its first model call (CHOMP-89).
+const MAX_CHANGED_CONTENT_CHARS: usize = 320_000;
+
+/// Cut `contents` to at most `cap` characters, ending the cut at a
+/// line boundary so the executor's line-number prefixes stay
+/// coherent. Returns the text to embed and whether a cut happened.
+fn truncate_contents(contents: &str, cap: usize) -> (&str, bool) {
+    if contents.chars().count() <= cap {
+        return (contents, false);
+    }
+    let mut end = contents
+        .char_indices()
+        .nth(cap)
+        .map(|(index, _)| index)
+        .unwrap_or(contents.len());
+    if let Some(newline) = contents[..end].rfind('\n') {
+        end = newline + 1;
+    }
+    (&contents[..end], true)
+}
+
 /// Assemble the opening user message: the diff, the full contents of
 /// every changed file, the repo map, and the contract entry — file
 /// contents read through the executor, the contract through its own
-/// channel (see the module docs for why).
+/// channel (see the module docs for why). File contents ride under
+/// the size budget above: a large change truncates or omits
+/// contents, with a note saying so, and the diff plus the session's
+/// tools carry what the budget left out.
 fn assemble_opening_context(
     snapshot: &Snapshot,
     diff_text: &str,
@@ -313,6 +350,7 @@ fn assemble_opening_context(
         out.push('\n');
     }
     out.push_str("```\n\n# Changed files (full contents at the head commit)\n");
+    let mut content_budget = MAX_CHANGED_CONTENT_CHARS;
     for changed in &snapshot.changed_files {
         let kind = match &changed.change {
             ChangeKind::Added => "added".to_string(),
@@ -324,8 +362,22 @@ fn assemble_opening_context(
         match read_full_file(executor, &changed.path) {
             Some(contents) if contents.is_empty() => out.push_str("(empty file)\n"),
             Some(contents) => {
-                out.push_str(&contents);
+                if content_budget == 0 {
+                    out.push_str("(full contents omitted: the opening-context size budget is spent on earlier files; the diff above covers this change and the read_file tool can fetch the file)\n");
+                    continue;
+                }
+                let cap = MAX_FILE_CONTENT_CHARS.min(content_budget);
+                let (text, truncated) = truncate_contents(&contents, cap);
+                content_budget -= text.chars().count();
+                out.push_str(text);
                 out.push('\n');
+                if truncated {
+                    out.push_str(&format!(
+                        "(contents truncated by the opening-context size budget: {} of {} characters shown; the read_file tool can fetch the rest)\n",
+                        text.chars().count(),
+                        contents.chars().count(),
+                    ));
+                }
             }
             None => out
                 .push_str("(not present at head — deleted, binary, or unreadable; see the diff)\n"),
@@ -809,6 +861,114 @@ mod tests {
         assert!(
             opening.contains("MARKER_DEEP_LINE"),
             "full contents reach past the first read window"
+        );
+    }
+
+    #[test]
+    fn opening_context_truncates_an_oversized_file() {
+        // CHOMP-89: one huge changed file must not push the whole
+        // file into the opening context; the per-file cap cuts it
+        // and the note names the cut.
+        let fixture = RepoFixture::new("cap-file");
+        fixture.write("AGENTS.md", "# Fixture repo notes\n");
+        let mut big = String::new();
+        for line in 1..=1_500 {
+            if line == 10 {
+                big.push_str("// MARKER_EARLY_LINE padding padding padding\n");
+            } else if line == 1_490 {
+                big.push_str("// MARKER_LATE_LINE padding padding padding\n");
+            } else {
+                big.push_str(&format!("// filler line {line} padding padding padding\n"));
+            }
+        }
+        fixture.write("src/big.rs", &big);
+        fixture.commit_all("base");
+        fixture.write(
+            "src/big.rs",
+            &big.replace("// filler line 2 ", "// filler line 2 changed "),
+        );
+        fixture.write_diff();
+        let snapshot = fixture.snapshot();
+        let executor = executor_for(&snapshot);
+
+        let opening = assemble_opening_context(
+            &snapshot,
+            &fixture.diff_text(),
+            &absent_contract(),
+            &executor,
+        );
+
+        assert!(
+            opening.contains("MARKER_EARLY_LINE"),
+            "the head of the file is in the opening context"
+        );
+        assert!(
+            !opening.contains("MARKER_LATE_LINE"),
+            "the tail of an oversized file stays out of the opening context"
+        );
+        assert!(
+            opening.contains("contents truncated by the opening-context size budget"),
+            "the truncation is noted in the context"
+        );
+    }
+
+    #[test]
+    fn opening_context_omits_files_past_the_total_budget() {
+        // CHOMP-89: with many sizable changed files, the shared
+        // budget runs out and later files get the omission note
+        // instead of contents, so the assembled prompt stays
+        // bounded no matter how many files changed.
+        let fixture = RepoFixture::new("cap-total");
+        fixture.write("AGENTS.md", "# Fixture repo notes\n");
+        let mut paths = Vec::new();
+        for file in 1..=14 {
+            let mut body = String::new();
+            for line in 1..=800 {
+                if line == 400 {
+                    body.push_str(&format!("// MARKER_FILE_{file} padding padding\n"));
+                } else {
+                    body.push_str(&format!("// file {file} filler line {line} padding\n"));
+                }
+            }
+            let path = format!("src/file{file:02}.rs");
+            fixture.write(&path, &body);
+            paths.push((file, path, body));
+        }
+        fixture.commit_all("base");
+        for (file, path, body) in &paths {
+            // Rewrite exactly one line per file (the full-line match
+            // keeps the diff hunk away from the marker at line 400).
+            let original = format!("// file {file} filler line 7 padding\n");
+            let changed = format!("// file {file} filler line 7 padding, changed\n");
+            fixture.write(path, &body.replace(&original, &changed));
+        }
+        fixture.write_diff();
+        let snapshot = fixture.snapshot();
+        let executor = executor_for(&snapshot);
+
+        let opening = assemble_opening_context(
+            &snapshot,
+            &fixture.diff_text(),
+            &absent_contract(),
+            &executor,
+        );
+
+        assert!(
+            opening.contains("MARKER_FILE_1"),
+            "early files still get their contents"
+        );
+        assert!(
+            opening.contains("full contents omitted: the opening-context size budget is spent"),
+            "files past the budget get the omission note"
+        );
+        assert!(
+            !opening.contains("MARKER_FILE_14"),
+            "the last file's contents stay out once the budget is spent"
+        );
+        assert!(
+            opening.len() <= MAX_CHANGED_CONTENT_CHARS + 32_000,
+            "the opening context stays bounded (got {} chars)",
+            opening.len()
         );
     }
 
