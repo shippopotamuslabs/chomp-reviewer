@@ -308,6 +308,20 @@ fn run_review(args: &ReviewArgs) -> Result<(), String> {
     });
     for record in &result.records {
         decision_entries.push(stage_entry(record));
+        if !record.completed {
+            // The job log is the first place an operator looks; a
+            // failed producer's reason belongs there, not only in
+            // the decision-log artifact (CHOMP-89).
+            eprintln!(
+                "chomp: {} producer failed ({}): {}",
+                record.stage.as_str(),
+                record
+                    .mode
+                    .map(fan_out::FailureMode::as_str)
+                    .unwrap_or("unknown"),
+                record.detail
+            );
+        }
     }
     let combined: Vec<outputs::Finding> = result
         .lens_findings
@@ -415,25 +429,7 @@ fn run_review(args: &ReviewArgs) -> Result<(), String> {
     outputs::write_decision_log(&decision_entries, &args.out_decisions)?;
     outputs::write_pr_agent(result.pr_agent_json.as_deref(), &args.out_pr_agent)?;
     if !result.any_ran_completed {
-        let failed: Vec<String> = result
-            .records
-            .iter()
-            .filter(|record| !record.completed)
-            .map(|record| {
-                format!(
-                    "{} ({})",
-                    record.stage.as_str(),
-                    record
-                        .mode
-                        .map(fan_out::FailureMode::as_str)
-                        .unwrap_or("unknown")
-                )
-            })
-            .collect();
-        return Err(format!(
-            "all review producers failed: {}",
-            failed.join(", ")
-        ));
+        return Err(all_producers_failed_error(&result.records));
     }
     for followup in followup_tools.take_followups() {
         decision_entries.push(outputs::pr_agent_followup(&followup));
@@ -442,6 +438,30 @@ fn run_review(args: &ReviewArgs) -> Result<(), String> {
         return Err(format!("synthesis failed: {reason}"));
     }
     Ok(())
+}
+
+/// The all-producers-failed error: every failed stage with its
+/// failure mode and its recorded reason, so the stderr line an
+/// operator reads carries the underlying error (provider status,
+/// timeout, compaction failure) instead of the bare mode label
+/// (CHOMP-89).
+fn all_producers_failed_error(records: &[fan_out::StageRecord]) -> String {
+    let failed: Vec<String> = records
+        .iter()
+        .filter(|record| !record.completed)
+        .map(|record| {
+            format!(
+                "{} ({}): {}",
+                record.stage.as_str(),
+                record
+                    .mode
+                    .map(fan_out::FailureMode::as_str)
+                    .unwrap_or("unknown"),
+                record.detail
+            )
+        })
+        .collect();
+    format!("all review producers failed: {}", failed.join("; "))
 }
 
 /// One stage record as a decision-log entry (plan D4): the run's
@@ -546,6 +566,46 @@ mod tests {
         let error = parse_cli(args).expect_err("missing --diff must fail");
         assert!(
             error.contains("missing required argument `--diff`"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn all_producers_failed_error_carries_each_reason() {
+        // CHOMP-89: the headline error names the mode and the
+        // recorded reason per failed producer, so the job log shows
+        // the underlying error instead of the bare mode label.
+        let record = |stage: fan_out::Stage, detail: &str| fan_out::StageRecord {
+            stage,
+            completed: false,
+            mode: Some(fan_out::FailureMode::ProducerError),
+            detail: detail.to_string(),
+            note: None,
+            findings: None,
+            started_offset_ms: 0,
+            elapsed_ms: 1,
+        };
+        let records = vec![
+            record(
+                fan_out::Stage::Correctness,
+                "OpenRouter returned HTTP 400: context length exceeded",
+            ),
+            record(
+                fan_out::Stage::Structure,
+                "Compaction failed (tier=pipeline): prompt over threshold",
+            ),
+        ];
+        let error = all_producers_failed_error(&records);
+        assert!(
+            error.starts_with("all review producers failed: "),
+            "{error}"
+        );
+        assert!(
+            error.contains("correctness (producer_error): OpenRouter returned HTTP 400"),
+            "{error}"
+        );
+        assert!(
+            error.contains("structure (producer_error): Compaction failed"),
             "{error}"
         );
     }
