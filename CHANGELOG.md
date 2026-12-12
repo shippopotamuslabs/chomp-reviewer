@@ -1,5 +1,11 @@
 # Changelog
 
+## v2.5.2 (2026-12-12)
+
+Fix: reviews no longer fail on changes with large diffs (CHOMP-90). v2.5.1 (CHOMP-89) bounded the changed-file contents embedded in the lens opening context, but the change's diff itself still rode in the opening context unbounded, so a change with a large enough diff pushed the assembled prompt past the session engine's prompt ceiling and every lens failed before its first model call; range reviews kept dying with the oversized-context failure after v2.5.1. The diff now rides under its own budget (32,000 characters per file section, 320,000 across the change): sections over the cap are truncated, and sections past the spent budget are replaced with an omission note recording that the changed-file contents and the session's `read_file` tool carry the file.
+
+Consumer action: bump both pins to v2.5.2 together.
+
 ## v2.5.1 (2026-12-11)
 
 Fix: reviews no longer fail outright on many-file changes (CHOMP-89). The lens opening context embedded the full contents of every changed file with no size bound, so a change touching enough or large enough files pushed the assembled prompt past the session engine's prompt ceiling and every lens failed before its first model call; the run died with `all review producers failed` and produced no review. Five Enclave landings lost their range reviews this way on 2026-12-10/11. File contents in the opening context now ride under a size budget (32,000 characters per file, 320,000 across the change) with truncation and omission notes recorded in the context; the diff and the session's `read_file` tool carry the rest.
