@@ -328,6 +328,36 @@ const MAX_DIFF_SECTION_CHARS: usize = 32_000;
 /// model call (CHOMP-90).
 const MAX_DIFF_CHARS: usize = 320_000;
 
+/// Per-section cap on the repository map embedded in an opening
+/// context, in characters. The map grows with the repository, not
+/// with the change: an Enclave-sized tree renders to ~468k
+/// characters (~107k tokens by the engine's estimate), over half
+/// the session window before the diff or contents are counted.
+/// CHOMP-89/90 capped the diff and the contents but left the map
+/// whole, so a large repo's opening started within ~1.4k tokens of
+/// the engine's hard ceiling and the first model turn pushed it
+/// over — and no compaction tier could shrink a lone opening
+/// message (summary is disabled in lens sessions, Fifo is off on
+/// the mid-turn and post-tool-result triggers, TextTruncate sits
+/// outside the policy tier, and the remaining tiers act on tool
+/// results and history), so every producer failed with a pipeline
+/// compaction error (CHOMP-92). Past the cap the map is cut at a
+/// line boundary and the note under it names the cut; the session's
+/// `list_dir` and `grep` tools carry the rest.
+pub(crate) const MAX_REPO_MAP_CHARS: usize = 128_000;
+
+/// Total cap on an opening context's payload sections — the
+/// bounded diff, the changed-file contents, and the repository
+/// map — in characters. The per-section caps alone do not compose
+/// to a fit: a change that maxed the diff and contents budgets
+/// (320k + 320k) would leave no room for the map inside the
+/// session window. The map is assembled last and takes whatever of
+/// this envelope the diff and contents did not spend, so the three
+/// sections together stay inside the window on changes of any
+/// size. (The contract section rides under its own line cap in
+/// `contract.rs` and is outside this envelope.)
+pub(crate) const MAX_OPENING_CHARS: usize = 640_000;
+
 /// Split a unified diff into its per-file sections: each section
 /// starts at a `diff --git ` line and runs to the next one. Any text
 /// before the first header (a combined-diff preamble, say) is its
@@ -385,6 +415,35 @@ fn bounded_diff(diff_text: &str) -> String {
     out
 }
 
+/// The repository map as it rides in an opening context: whole
+/// entry lines under `budget` characters, cut at a line boundary,
+/// with a note naming how many of the map's entries are shown.
+/// A map that fits the budget renders whole, exactly as
+/// [`RepoMap::render`] does.
+pub(crate) fn bounded_repo_map(snapshot: &Snapshot, budget: usize) -> String {
+    let map = &snapshot.repo_map;
+    let full = map.render();
+    if full.chars().count() <= budget {
+        return full;
+    }
+    let mut out = String::new();
+    let mut shown = 0usize;
+    for entry in &map.entries {
+        let line = format!("{} ({})\n", entry.path, entry.size);
+        if out.chars().count() + line.chars().count() > budget {
+            break;
+        }
+        shown += 1;
+        out.push_str(&line);
+    }
+    out.push_str(&format!(
+        "(repository map truncated by the opening-context size budget: {shown} of {} mapped files shown, {} files in the repository; the list_dir and grep tools can explore the rest)\n",
+        map.entries.len(),
+        map.total_files,
+    ));
+    out
+}
+
 /// Cut `contents` to at most `cap` characters, ending the cut at a
 /// line boundary so the executor's line-number prefixes stay
 /// coherent. Returns the text to embed and whether a cut happened.
@@ -411,7 +470,10 @@ fn truncate_contents(contents: &str, cap: usize) -> (&str, bool) {
 /// contents, with a note saying so, and the diff plus the session's
 /// tools carry what the budget left out. The diff rides under its
 /// own budget (`bounded_diff`): a large change truncates or omits
-/// diff sections the same way.
+/// diff sections the same way. The repository map rides under
+/// [`bounded_repo_map`], capped by its own budget and by what the
+/// opening envelope ([`MAX_OPENING_CHARS`]) leaves after the diff
+/// and contents.
 fn assemble_opening_context(
     snapshot: &Snapshot,
     diff_text: &str,
@@ -459,11 +521,16 @@ fn assemble_opening_context(
                 .push_str("(not present at head — deleted, binary, or unreadable; see the diff)\n"),
         }
     }
+    // The map takes the smaller of its own cap and what the
+    // opening envelope has left after the diff and contents, so
+    // the payload sections together stay inside the window
+    // (CHOMP-92).
+    let map_budget = MAX_REPO_MAP_CHARS.min(MAX_OPENING_CHARS.saturating_sub(out.chars().count()));
     out.push_str(&format!(
         "\n# Repository map (head {})\n\n",
         snapshot.head_sha
     ));
-    out.push_str(&snapshot.repo_map.render());
+    out.push_str(&bounded_repo_map(snapshot, map_budget));
     if let Some(section) = contract_section(contract) {
         out.push_str(&section);
     }
@@ -1103,6 +1170,183 @@ mod tests {
             opening.len() <= MAX_DIFF_CHARS + MAX_CHANGED_CONTENT_CHARS + 32_000,
             "the opening context stays bounded (got {} chars)",
             opening.len()
+        );
+    }
+
+    /// Repo-map entries whose render runs past the map budget:
+    /// `count` entries with Enclave-length paths (CHOMP-92).
+    fn oversized_map_entries(count: usize) -> Vec<chomp::snapshot::RepoEntry> {
+        (0..count)
+            .map(|i| chomp::snapshot::RepoEntry {
+                path: format!(
+                    "packages/module-{i:04}/src/main/kotlin/com/example/deep/FileName{i:04}.kt"
+                ),
+                size: 1_234,
+            })
+            .collect()
+    }
+
+    /// A hand-built snapshot over a fixture tree, carrying a
+    /// synthetic repo map and changed-file list (CHOMP-92 tests).
+    fn snapshot_with_map(
+        fixture: &RepoFixture,
+        entries: Vec<chomp::snapshot::RepoEntry>,
+        total_files: usize,
+        changed_files: Vec<chomp::snapshot::ChangedFile>,
+    ) -> Snapshot {
+        Snapshot {
+            head_sha: "deadbeef".to_string(),
+            root: fixture.repo.clone(),
+            repo_map: chomp::snapshot::RepoMap {
+                head_sha: "deadbeef".to_string(),
+                entries,
+                total_files,
+                truncated: false,
+            },
+            changed_files,
+        }
+    }
+
+    #[test]
+    fn opening_context_bounds_an_oversized_repo_map() {
+        // CHOMP-92: the repo map grows with the repository, not the
+        // change. A map past its budget is cut at a line boundary
+        // and the note names the cut, so a large repo's opening no
+        // longer starts at the edge of the session window.
+        let fixture = RepoFixture::new("cap-map");
+        fixture.write("AGENTS.md", "# Fixture repo notes\n");
+        fixture.commit_all("base");
+        let snapshot = snapshot_with_map(&fixture, oversized_map_entries(2_000), 2_000, Vec::new());
+        let executor = executor_for(&snapshot);
+        let diff = "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1 +1 @@\n-old\n+new\n";
+
+        let opening = assemble_opening_context(&snapshot, diff, &absent_contract(), &executor);
+
+        assert!(
+            opening.contains("repository map truncated by the opening-context size budget"),
+            "the map truncation is noted in the context"
+        );
+        assert!(
+            opening.contains("of 2000 mapped files shown, 2000 files in the repository"),
+            "the note names the shown and total counts"
+        );
+        assert!(
+            !opening.contains("FileName1999.kt"),
+            "entries past the map budget stay out of the opening context"
+        );
+        assert!(
+            opening.len() <= MAX_REPO_MAP_CHARS + 4_000,
+            "the opening stays near the map budget (got {} chars)",
+            opening.len()
+        );
+    }
+
+    #[test]
+    fn opening_context_omits_the_repo_map_when_the_payload_budget_is_spent() {
+        // CHOMP-92: the diff and contents budgets together can
+        // spend the whole opening envelope; the map then shows no
+        // entries at all, only its note, so the payload sections
+        // together never pass the envelope.
+        let fixture = RepoFixture::new("cap-map-envelope");
+        fixture.write("AGENTS.md", "# Fixture repo notes\n");
+        // Ten changed files, each past the per-file contents cap,
+        // so the contents sections together spend their whole
+        // shared budget (10 x 32k of 320k).
+        let mut changed_files = Vec::new();
+        for file in 0..10 {
+            let mut big = String::new();
+            for line in 1..=300 {
+                big.push_str(&format!(
+                    "// payload {file} line {line} padding padding padding padding padding padding padding padding padding padding padding padding padding padding padding\n"
+                ));
+            }
+            let path = format!("src/big{file}.kt");
+            fixture.write(&path, &big);
+            changed_files.push(chomp::snapshot::ChangedFile {
+                path,
+                change: ChangeKind::Modified,
+            });
+        }
+        fixture.commit_all("base");
+        let snapshot =
+            snapshot_with_map(&fixture, oversized_map_entries(2_000), 2_000, changed_files);
+        let executor = executor_for(&snapshot);
+        let mut diff = String::new();
+        for file in 0..20 {
+            diff.push_str(&format!("diff --git a/src/f{file}.rs b/src/f{file}.rs\n"));
+            for _ in 0..3_500 {
+                diff.push_str("+added line\n");
+            }
+        }
+
+        let opening = assemble_opening_context(&snapshot, &diff, &absent_contract(), &executor);
+
+        assert!(
+            opening.contains("0 of 2000 mapped files shown"),
+            "the map is omitted whole when the envelope is spent"
+        );
+        assert!(
+            !opening.contains("FileName0000.kt"),
+            "no map entries ride when the envelope is spent"
+        );
+        assert!(
+            opening.len() <= MAX_OPENING_CHARS + 32_000,
+            "the opening stays inside the envelope plus notes (got {} chars)",
+            opening.len()
+        );
+    }
+
+    #[test]
+    fn review_completes_with_a_large_repo_map() {
+        // CHOMP-92, end to end: a real captured snapshot whose map
+        // renders past the map budget still produces a completed
+        // review, and the opening the model received carries the
+        // bounded map with its note.
+        let fixture = RepoFixture::new("big-map-review");
+        fixture.write("AGENTS.md", "# Fixture repo notes\n");
+        for i in 0..2_200 {
+            fixture.write(
+                &format!("bulk/module-{i:04}/src/main/kotlin/com/example/deep/FileName{i:04}.kt"),
+                "// filler\n",
+            );
+        }
+        fixture.write("src/main.rs", "fn main() {}\n");
+        fixture.commit_all("base");
+        fixture.write("src/main.rs", "fn main() { println!(\"hi\"); }\n");
+        fixture.write_diff();
+        let snapshot = fixture.snapshot();
+        assert!(
+            snapshot.repo_map.render().len() > MAX_REPO_MAP_CHARS,
+            "the fixture map exceeds the map budget (got {} chars)",
+            snapshot.repo_map.render().len()
+        );
+        let executor = executor_for(&snapshot);
+        let transport = ScriptedTransport::new(
+            vec![text_response(EMPTY_ENVELOPE)],
+            text_response(EMPTY_ENVELOPE),
+        );
+
+        let outcome = run_correctness_session(
+            &snapshot,
+            &fixture.diff_text(),
+            &absent_contract(),
+            &transport,
+            &executor,
+            AgentConfig::default(),
+            None,
+        );
+
+        assert_eq!(
+            outcome,
+            LensOutcome::Completed {
+                findings: Vec::new(),
+                note: None
+            }
+        );
+        let opening = transport.request_text(0);
+        assert!(
+            opening.contains("repository map truncated by the opening-context size budget"),
+            "the model received the bounded map with its note"
         );
     }
 

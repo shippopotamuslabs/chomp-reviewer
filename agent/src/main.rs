@@ -288,8 +288,11 @@ fn run_review(args: &ReviewArgs) -> Result<(), String> {
     // Synthesis inputs captured before the fan-out move: the rendered
     // repo map, and clones of the diff, contract, and executor the
     // synthesizer session needs after the producers report. The
-    // follow-up timeout is the PR-Agent stage budget.
-    let synthesis_repo_map = snapshot.repo_map.render();
+    // follow-up timeout is the PR-Agent stage budget. The map rides
+    // under the same opening-context budget as the lens openings
+    // (CHOMP-92); the PR-Agent artifact above keeps the full render,
+    // since it is a file for the subprocess, not a session prompt.
+    let synthesis_repo_map = sessions::bounded_repo_map(&snapshot, sessions::MAX_REPO_MAP_CHARS);
     let followup_timeout = timeouts.pr_agent;
     let result = fan_out::run_fan_out(fan_out::FanOutInputs {
         snapshot,
