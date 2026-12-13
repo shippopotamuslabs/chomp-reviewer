@@ -243,6 +243,10 @@ pub enum ChangeKind {
 pub struct ChangedFile {
     pub path: String,
     pub change: ChangeKind,
+    /// The `.chompignore` pattern that excluded this file from review
+    /// (CHOMP-94), read from the marker line the diff filter leaves in
+    /// the section's header block; `None` for a normally reviewed file.
+    pub excluded_by: Option<String>,
 }
 
 /// The captured snapshot: head SHA, checkout root, repo map, and the
@@ -473,6 +477,7 @@ fn parse_changed_files(text: &str) -> Result<Vec<ChangedFile>, SnapshotError> {
         deleted: bool,
         rename_from: Option<String>,
         rename_to: Option<String>,
+        excluded_by: Option<String>,
     }
 
     fn finish(pending: Pending) -> Result<ChangedFile, SnapshotError> {
@@ -483,11 +488,13 @@ fn parse_changed_files(text: &str) -> Result<Vec<ChangedFile>, SnapshotError> {
             deleted,
             rename_from,
             rename_to,
+            excluded_by,
         } = pending;
         if let (Some(from), Some(to)) = (rename_from, rename_to) {
             return Ok(ChangedFile {
                 path: to,
                 change: ChangeKind::Renamed { from },
+                excluded_by,
             });
         }
         let unparsed = || SnapshotError::DiffParse {
@@ -497,16 +504,19 @@ fn parse_changed_files(text: &str) -> Result<Vec<ChangedFile>, SnapshotError> {
             Ok(ChangedFile {
                 path: b_path.ok_or_else(unparsed)?,
                 change: ChangeKind::Added,
+                excluded_by,
             })
         } else if deleted {
             Ok(ChangedFile {
                 path: a_path.ok_or_else(unparsed)?,
                 change: ChangeKind::Deleted,
+                excluded_by,
             })
         } else {
             Ok(ChangedFile {
                 path: b_path.or(a_path).ok_or_else(unparsed)?,
                 change: ChangeKind::Modified,
+                excluded_by,
             })
         }
     }
@@ -551,6 +561,12 @@ fn parse_changed_files(text: &str) -> Result<Vec<ChangedFile>, SnapshotError> {
             section.rename_from = Some(unquote_path(from.trim())?);
         } else if let Some(to) = line.strip_prefix("rename to ") {
             section.rename_to = Some(unquote_path(to.trim())?);
+        } else if let Some(rest) = line.strip_prefix("chompignore: excluded by pattern '") {
+            // The CHOMP-94 diff filter's marker line: the pattern is
+            // the text up to the next single quote.
+            if let Some(end) = rest.find('\'') {
+                section.excluded_by = Some(rest[..end].to_string());
+            }
         }
     }
     if let Some(section) = pending.take() {
@@ -825,6 +841,7 @@ mod tests {
         ChangedFile {
             path: path.to_string(),
             change: ChangeKind::Modified,
+            excluded_by: None,
         }
     }
 
@@ -975,24 +992,29 @@ Binary files a/assets/logo.png and b/assets/logo.png differ
                 ChangedFile {
                     path: "src/main.rs".to_string(),
                     change: ChangeKind::Modified,
+                    excluded_by: None,
                 },
                 ChangedFile {
                     path: "src/new.rs".to_string(),
                     change: ChangeKind::Added,
+                    excluded_by: None,
                 },
                 ChangedFile {
                     path: "src/old.rs".to_string(),
                     change: ChangeKind::Deleted,
+                    excluded_by: None,
                 },
                 ChangedFile {
                     path: "src/after.rs".to_string(),
                     change: ChangeKind::Renamed {
                         from: "src/before.rs".to_string(),
                     },
+                    excluded_by: None,
                 },
                 ChangedFile {
                     path: "assets/logo.png".to_string(),
                     change: ChangeKind::Modified,
+                    excluded_by: None,
                 },
             ]
         );
@@ -1054,12 +1076,14 @@ rename to \"new caf\\303\\251.md\"
                 ChangedFile {
                     path: "café.md".to_string(),
                     change: ChangeKind::Modified,
+                    excluded_by: None,
                 },
                 ChangedFile {
                     path: "new café.md".to_string(),
                     change: ChangeKind::Renamed {
                         from: "old café.md".to_string(),
                     },
+                    excluded_by: None,
                 },
             ]
         );
@@ -1098,6 +1122,44 @@ rename to x.md
         assert!(
             matches!(error, SnapshotError::DiffParse { .. }),
             "{error:?}"
+        );
+    }
+
+    #[test]
+    fn chompignore_marker_parses_into_excluded_by() {
+        // The CHOMP-94 diff filter keeps an excluded file's header
+        // block, drops its hunks, and appends this marker line; the
+        // parser surfaces the pattern on the ChangedFile.
+        let diff = "\
+diff --git a/core/data/schemas/8.json b/core/data/schemas/8.json
+new file mode 100644
+index 0000000..1111111
+--- /dev/null
++++ b/core/data/schemas/8.json
+chompignore: excluded by pattern '**/schemas/**' (2908 changed lines omitted)
+diff --git a/src/main.rs b/src/main.rs
+index 1111111..2222222 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -1 +1 @@
+-old
++new
+";
+        let changed = parse_changed_files(diff).expect("parse diff");
+        assert_eq!(
+            changed,
+            vec![
+                ChangedFile {
+                    path: "core/data/schemas/8.json".to_string(),
+                    change: ChangeKind::Added,
+                    excluded_by: Some("**/schemas/**".to_string()),
+                },
+                ChangedFile {
+                    path: "src/main.rs".to_string(),
+                    change: ChangeKind::Modified,
+                    excluded_by: None,
+                },
+            ]
         );
     }
 
@@ -1176,6 +1238,7 @@ rename to x.md
             vec![ChangedFile {
                 path: "src/lib.rs".to_string(),
                 change: ChangeKind::Modified,
+                excluded_by: None,
             }]
         );
         fs::remove_dir_all(&base).expect("clean temp dir");
@@ -1245,6 +1308,7 @@ rename to x.md
                 change: ChangeKind::Renamed {
                     from: "old.rs".to_string(),
                 },
+                excluded_by: None,
             }],
         };
         let json = serde_json::to_string(&snapshot).expect("serialize snapshot");

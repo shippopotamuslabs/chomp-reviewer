@@ -196,6 +196,21 @@ jobs:
           python3 .forge/fetch_diff_github.py "$GITHUB_API_URL" "$GITHUB_REPOSITORY" \
             "$PR_NUMBER" "$GITHUB_TOKEN" --output mr.diff
 
+      - name: Apply .chompignore exclusions
+        # CHOMP-94: filter generated-file sections (Room schema JSON
+        # and the like) out of mr.diff before the size gate and every
+        # producer reads it — one choke point for the whole pipeline.
+        # The patterns are fetched at the PR's BASE sha, never the PR
+        # head: a pull request must not be able to weaken its own
+        # review configuration. No .chompignore on the base means no
+        # exclusions and the diff passes through untouched.
+        working-directory: forge
+        env:
+          GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}
+          BASE_REF: ${{ github.event.pull_request.base.sha }}
+        run: |
+          python3 .forge/chompignore.py --diff mr.diff --base-ref "$BASE_REF"
+
       - name: Fetch linked ticket context
         continue-on-error: true
         working-directory: forge
