@@ -10,6 +10,12 @@
 //! because the adapter can spend a few seconds reaping a killed child
 //! before returning its own typed `TimedOut`.
 //!
+//! On completion the PR-Agent stage is a producer of record
+//! (CHOMP-93): its review JSON is converted into candidate findings
+//! (`pr_agent::findings_from_review_json`), the stage record carries
+//! their count, and `main` feeds them into synthesis alongside the
+//! lens findings. Failure and timeout paths carry no findings.
+//!
 //! The PR-Agent producer runs through an injected [`PrAgentRunner`]
 //! seam rather than calling the adapter directly: adapter failures
 //! depend on process-global environment variables, so calling the
@@ -158,6 +164,11 @@ pub(crate) struct FanOutResult {
     pub records: Vec<StageRecord>,
     pub lens_findings: Vec<(Stage, Vec<Finding>)>,
     pub pr_agent_json: Option<String>,
+    /// Candidate findings converted from the completed PR-Agent
+    /// review (CHOMP-93): `Some` on completion (possibly empty),
+    /// `None` on every failure/timeout path, mirroring the record's
+    /// findings count.
+    pub pr_agent_findings: Option<Vec<Finding>>,
     pub any_ran_completed: bool,
 }
 
@@ -211,7 +222,8 @@ pub(crate) fn run_fan_out(inputs: FanOutInputs) -> FanOutResult {
         }
         records.push(record);
     }
-    let (pr_record, json) = collect_pr_agent(origin, pr_agent, pr_deadline, inputs.timeouts);
+    let (pr_record, json, pr_agent_findings) =
+        collect_pr_agent(origin, pr_agent, pr_deadline, inputs.timeouts);
     records.push(pr_record);
 
     let any_ran_completed = records
@@ -221,6 +233,7 @@ pub(crate) fn run_fan_out(inputs: FanOutInputs) -> FanOutResult {
         records,
         lens_findings,
         pr_agent_json: json,
+        pr_agent_findings,
         any_ran_completed,
     }
 }
@@ -374,7 +387,7 @@ fn collect_pr_agent(
     spawned: (Instant, mpsc::Receiver<PrAgentOutcome>),
     deadline: Instant,
     timeouts: StageTimeouts,
-) -> (StageRecord, Option<String>) {
+) -> (StageRecord, Option<String>, Option<Vec<Finding>>) {
     let (started, rx) = spawned;
     let stage = Stage::PrAgent;
     let started_offset_ms = started.duration_since(origin).as_millis();
@@ -397,6 +410,7 @@ fn collect_pr_agent(
                     elapsed_ms: Instant::now().duration_since(started).as_millis(),
                 },
                 None,
+                None,
             );
         }
     };
@@ -404,19 +418,20 @@ fn collect_pr_agent(
     match collected {
         Some(outcome) => {
             let converted = convert_pr_agent_outcome(outcome);
-            (
-                StageRecord {
-                    stage,
-                    completed: converted.completed,
-                    mode: converted.mode,
-                    detail: converted.detail,
-                    note: None,
-                    findings: None,
-                    started_offset_ms,
-                    elapsed_ms,
-                },
-                converted.json,
-            )
+            let record = StageRecord {
+                stage,
+                completed: converted.completed,
+                mode: converted.mode,
+                detail: converted.detail,
+                note: None,
+                findings: converted
+                    .completed
+                    .then_some(converted.findings.len()),
+                started_offset_ms,
+                elapsed_ms,
+            };
+            let kept = converted.completed.then_some(converted.findings);
+            (record, converted.json, kept)
         }
         None => (
             StageRecord {
@@ -433,6 +448,7 @@ fn collect_pr_agent(
                 started_offset_ms,
                 elapsed_ms,
             },
+            None,
             None,
         ),
     }
@@ -496,39 +512,48 @@ fn convert_lens_outcome(outcome: LensOutcome) -> ConvertedLens {
 }
 
 /// A converted PR-Agent outcome: the record fields plus the review
-/// JSON to keep when the stage completed.
+/// JSON and the candidate findings converted from it (CHOMP-93) to
+/// keep when the stage completed.
 struct ConvertedPrAgent {
     completed: bool,
     mode: Option<FailureMode>,
     detail: String,
     json: Option<String>,
+    findings: Vec<Finding>,
 }
 
 fn convert_pr_agent_outcome(outcome: PrAgentOutcome) -> ConvertedPrAgent {
     match outcome {
-        PrAgentOutcome::Completed { json } => ConvertedPrAgent {
-            completed: true,
-            mode: None,
-            detail: "PR-Agent review captured".to_string(),
-            json: Some(json),
-        },
+        PrAgentOutcome::Completed { json } => {
+            let findings = crate::pr_agent::findings_from_review_json(&json);
+            ConvertedPrAgent {
+                completed: true,
+                mode: None,
+                detail: "PR-Agent review captured".to_string(),
+                json: Some(json),
+                findings,
+            }
+        }
         PrAgentOutcome::ProducerFailure { reason } => ConvertedPrAgent {
             completed: false,
             mode: Some(FailureMode::ProducerError),
             detail: reason,
             json: None,
+            findings: Vec::new(),
         },
         PrAgentOutcome::InvalidOutput { reason } => ConvertedPrAgent {
             completed: false,
             mode: Some(FailureMode::InvalidOutput),
             detail: reason,
             json: None,
+            findings: Vec::new(),
         },
         PrAgentOutcome::TimedOut { reason } => ConvertedPrAgent {
             completed: false,
             mode: Some(FailureMode::TimedOut),
             detail: reason,
             json: None,
+            findings: Vec::new(),
         },
     }
 }
@@ -891,6 +916,7 @@ mod tests {
             );
         }
         assert_eq!(result.pr_agent_json, None);
+        assert_eq!(result.pr_agent_findings, None);
         assert!(result.any_ran_completed);
     }
 
@@ -1133,6 +1159,22 @@ mod tests {
         assert_eq!(completed.mode, None);
         assert_eq!(completed.detail, "PR-Agent review captured");
         assert_eq!(completed.json, Some("{\"review\":{}}".to_string()));
+        assert!(completed.findings.is_empty());
+
+        // CHOMP-93: a completed review with key issues converts them
+        // into candidate findings on the completed path.
+        let with_issues = convert_pr_agent_outcome(PrAgentOutcome::Completed {
+            json: concat!(
+                "{\"review\":{\"key_issues_to_review\":[",
+                "{\"relevant_file\":\"src/app.rs\",\"issue_header\":\"h\",",
+                "\"issue_content\":\"c\",\"start_line\":2,\"end_line\":3}]}}"
+            )
+            .to_string(),
+        });
+        assert!(with_issues.completed);
+        assert_eq!(with_issues.findings.len(), 1);
+        assert_eq!(with_issues.findings[0].file, "src/app.rs");
+        assert_eq!(with_issues.findings[0].line_start, 2);
 
         let table = [
             (
@@ -1160,6 +1202,7 @@ mod tests {
             assert_eq!(converted.mode, Some(mode));
             assert!(!converted.detail.is_empty());
             assert_eq!(converted.json, None);
+            assert!(converted.findings.is_empty());
         }
     }
 
@@ -1395,7 +1438,8 @@ mod tests {
         let (_tx, rx) = mpsc::channel::<PrAgentOutcome>();
         let started = Instant::now();
         let deadline = Instant::now();
-        let (record, json) = collect_pr_agent(origin, (started, rx), deadline, timeouts);
+        let (record, json, findings) = collect_pr_agent(origin, (started, rx), deadline, timeouts);
+        assert_eq!(findings, None);
         assert!(!record.completed);
         assert_eq!(record.mode, Some(FailureMode::TimedOut));
         assert!(
@@ -1430,8 +1474,42 @@ mod tests {
         assert!(pr.completed);
         assert_eq!(pr.mode, None);
         assert_eq!(pr.detail, "PR-Agent review captured");
-        assert_eq!(pr.findings, None);
+        // CHOMP-93: a completed stage records its findings count in
+        // the stage record (serialized into chomp-decisions.json by
+        // main's stage_entry) — Some(0) here, never null; failures
+        // keep None.
+        assert_eq!(pr.findings, Some(0));
         assert_eq!(result.pr_agent_json.as_deref(), Some(json));
+        assert_eq!(result.pr_agent_findings, Some(Vec::new()));
         assert!(result.any_ran_completed);
+    }
+
+    #[test]
+    fn completed_pr_agent_findings_count_and_candidates_are_recorded() {
+        let fixture = FixtureRepo::new("pr-findings");
+        let json = concat!(
+            "{\"review\":{\"key_issues_to_review\":[",
+            "{\"relevant_file\":\"src/app.rs\",\"issue_header\":\"first\",",
+            "\"issue_content\":\"one\",\"start_line\":2,\"end_line\":2},",
+            "{\"relevant_file\":\"src/app.rs\",\"issue_header\":\"second\",",
+            "\"issue_content\":\"two\",\"start_line\":4,\"end_line\":6}]}}"
+        );
+        let result = run_with(
+            &fixture,
+            absent_contract(),
+            scripted(&lens_envelope("correctness")),
+            scripted(&lens_envelope("structure")),
+            scripted("{\"findings\":[]}"),
+            completed_runner(json),
+            generous_timeouts(),
+        );
+
+        let pr = record_by_stage(&result, Stage::PrAgent);
+        assert!(pr.completed);
+        assert_eq!(pr.findings, Some(2));
+        let findings = result.pr_agent_findings.expect("completed findings");
+        assert_eq!(findings.len(), 2);
+        assert_eq!(findings[1].title, "second");
+        assert_eq!(findings[1].line_end, 6);
     }
 }
