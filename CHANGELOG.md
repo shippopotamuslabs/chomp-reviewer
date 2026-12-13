@@ -1,5 +1,13 @@
 # Changelog
 
+## v2.5.3 (2026-12-13)
+
+Fix: the repository map in lens and synthesis openings is now directory structure only (CHOMP-92). The map previously rode in every opening as one `path (size)` line per file in the repo; on an Enclave-sized tree that rendered to over 500,000 characters, so openings started at the session engine's prompt ceiling and the first model turn pushed every lens into the pipeline compaction failure (`producer_outage` on all three lenses, verified on Enclave PR #322 under v2.5.2). Openings now carry the module-level directory structure (directories to depth 3, each with its recursive file count, 7,243 characters on the same Enclave tree), the full file listing only for directories containing changed files, and an explicit note that the session's `list_dir` tool explores anything deeper on demand. The full per-file render remains where it is used as a file for the PR-Agent subprocess, not as prompt text.
+
+Change: PR-Agent is now a producer of record (CHOMP-93). Its structured review results (`review.key_issues_to_review`) are converted at fan-out into candidate findings tagged with PR-Agent provenance, recorded with a real findings count in the decision log, and adjudicated by synthesis in the same pool as the Thermos lens findings, deduped against them (an overlap on the same file and lines merges into one finding carrying both provenances). Before, PR-Agent's output reached synthesis only as evidence and reconciliation barred any finding sourced only from it, so an issue it spotted alone could never be reported. PR-Agent assigns no severity; synthesis assigns severity during adjudication, as it does for merged lens findings.
+
+Consumer action: bump both pins to v2.5.3 together.
+
 ## v2.5.2 (2026-12-12)
 
 Fix: reviews no longer fail on changes with large diffs (CHOMP-90). v2.5.1 (CHOMP-89) bounded the changed-file contents embedded in the lens opening context, but the change's diff itself still rode in the opening context unbounded, so a change with a large enough diff pushed the assembled prompt past the session engine's prompt ceiling and every lens failed before its first model call; range reviews kept dying with the oversized-context failure after v2.5.1. The diff now rides under its own budget (32,000 characters per file section, 320,000 across the change): sections over the cap are truncated, and sections past the spent budget are replaced with an omission note recording that the changed-file contents and the session's `read_file` tool carry the file.
