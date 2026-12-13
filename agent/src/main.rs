@@ -329,15 +329,34 @@ fn run_review(args: &ReviewArgs) -> Result<(), String> {
             );
         }
     }
-    let combined: Vec<outputs::Finding> = result
+    // Deterministic pre-dedup (FRG-25, proposal §8.8): every
+    // producer's findings — the three lenses in canonical order,
+    // then the PR-Agent candidates (CHOMP-93: a producer of record,
+    // converted from its review JSON at fan-out) — are clustered for
+    // the synthesizer below, each tagged with its producer source.
+    // Annotation only — every member reaches the session.
+    let mut producers: Vec<synthesis::ProducerFinding> = result
         .lens_findings
         .iter()
-        .flat_map(|(_, findings)| findings.clone())
+        .flat_map(|(stage, findings)| {
+            findings
+                .iter()
+                .cloned()
+                .map(move |finding| synthesis::ProducerFinding {
+                    source: stage.as_str().to_string(),
+                    finding,
+                })
+        })
         .collect();
-    // Deterministic pre-dedup (FRG-25, proposal §8.8): the combined
-    // producer findings are clustered for the synthesizer below.
-    // Annotation only — every member reaches the session.
-    let clustered = synthesis::cluster_findings(&combined);
+    if let Some(pr_agent_findings) = &result.pr_agent_findings {
+        producers.extend(pr_agent_findings.iter().cloned().map(|finding| {
+            synthesis::ProducerFinding {
+                source: fan_out::Stage::PrAgent.as_str().to_string(),
+                finding,
+            }
+        }));
+    }
+    let clustered = synthesis::cluster_producer_findings(&producers);
     // Synthesis (FRG-26, proposal §8.8): the synthesizer adjudicates
     // the clustered findings with repository tools and emits the
     // final findings plus one decision entry per producer finding.
@@ -430,6 +449,12 @@ fn run_review(args: &ReviewArgs) -> Result<(), String> {
         outputs::write_findings(
             findings,
             &outputs::lens_findings_path(&args.out_findings, stage.as_str()),
+        )?;
+    }
+    if let Some(pr_agent_findings) = &result.pr_agent_findings {
+        outputs::write_findings(
+            pr_agent_findings,
+            &outputs::lens_findings_path(&args.out_findings, fan_out::Stage::PrAgent.as_str()),
         )?;
     }
     outputs::write_decision_log(&decision_entries, &args.out_decisions)?;
@@ -614,6 +639,37 @@ mod tests {
             error.contains("structure (producer_error): Compaction failed"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn stage_entry_serializes_pr_agent_findings_count() {
+        // CHOMP-93 (b): the decisions log entry for a completed
+        // PR-Agent stage carries its real findings count, not null;
+        // a failed stage keeps null.
+        let completed = fan_out::StageRecord {
+            stage: fan_out::Stage::PrAgent,
+            completed: true,
+            mode: None,
+            detail: "PR-Agent review captured".to_string(),
+            note: None,
+            findings: Some(2),
+            started_offset_ms: 0,
+            elapsed_ms: 1,
+        };
+        let entry = stage_entry(&completed);
+        assert_eq!(entry["stage"], "pr_agent");
+        assert_eq!(entry["status"], "completed");
+        assert_eq!(entry["findings"], 2);
+
+        let failed = fan_out::StageRecord {
+            findings: None,
+            completed: false,
+            mode: Some(fan_out::FailureMode::ProducerError),
+            ..completed
+        };
+        let entry = stage_entry(&failed);
+        assert_eq!(entry["status"], "producer_outage");
+        assert!(entry["findings"].is_null());
     }
 
     #[test]

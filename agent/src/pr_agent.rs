@@ -55,6 +55,93 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 /// resolved value carries no provider prefix.
 use chomp::transport::DEFAULT_MODEL;
 
+use crate::outputs::{Finding, Severity};
+
+/// The category every finding converted from a PR-Agent key issue
+/// carries (CHOMP-93). PR-Agent assigns no defect class of its own,
+/// so its candidates are marked with the producer's name instead of
+/// an invented class; pre-dedup clustering treats this category as
+/// matching any lens category on the same file and line range,
+/// because an uncategorized report of the same code is exactly the
+/// duplicate dedup exists to fold together.
+pub const PR_AGENT_CATEGORY: &str = "PR-Agent";
+
+/// Convert a completed PR-Agent review JSON into candidate findings
+/// (CHOMP-93): PR-Agent is a producer of record, so each entry in
+/// `review.key_issues_to_review` becomes one [`Finding`] in the same
+/// pool the lenses feed.
+///
+/// Field mapping: `relevant_file` → `file`, `start_line`/`end_line`
+/// → the line range (absent or zero lines default to 1; a missing or
+/// inverted end collapses to the start), `issue_header` → `title`,
+/// `issue_content` → `description`. PR-Agent assigns no severity,
+/// so candidates carry the lowest severity, [`Severity::Low`], as a
+/// provisional value: synthesis adjudication sets the real severity
+/// on the final finding exactly as it calibrates lens severities —
+/// there is no parallel severity mechanism for this producer.
+/// Issues without a usable file are skipped, and a payload with no
+/// parseable `review` object or issue list yields no findings (the
+/// adapter's own validation already rejects those shapes upstream;
+/// conversion stays total so fan-out never fails on it).
+pub fn findings_from_review_json(review_json: &str) -> Vec<Finding> {
+    let parsed: serde_json::Value = match serde_json::from_str(review_json) {
+        Ok(parsed) => parsed,
+        Err(_) => return Vec::new(),
+    };
+    let Some(issues) = parsed
+        .get("review")
+        .and_then(|review| review.get("key_issues_to_review"))
+        .and_then(serde_json::Value::as_array)
+    else {
+        return Vec::new();
+    };
+    let mut findings = Vec::new();
+    for issue in issues {
+        let file = issue
+            .get("relevant_file")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|file| !file.is_empty());
+        let Some(file) = file else { continue };
+        let title = issue
+            .get("issue_header")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|title| !title.is_empty())
+            .unwrap_or("PR-Agent issue");
+        let description = issue
+            .get("issue_content")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|content| !content.is_empty())
+            .unwrap_or(title);
+        let line_start = issue
+            .get("start_line")
+            .and_then(serde_json::Value::as_u64)
+            .filter(|line| *line > 0)
+            .unwrap_or(1);
+        let line_end = issue
+            .get("end_line")
+            .and_then(serde_json::Value::as_u64)
+            .filter(|line| *line >= line_start)
+            .unwrap_or(line_start);
+        findings.push(Finding {
+            file: file.to_string(),
+            line_start,
+            line_end,
+            severity: Severity::Low,
+            category: PR_AGENT_CATEGORY.to_string(),
+            title: title.to_string(),
+            description: description.to_string(),
+            evidence: "Reported by the PR-Agent producer in its structured review JSON (key_issues_to_review).".to_string(),
+            fix_focus_areas: vec![format!("{file}[{line_start}-{line_end}]")],
+            recommended_fix: String::new(),
+            citations: None,
+        });
+    }
+    findings
+}
+
 /// Request for one PR-Agent producer run.
 #[derive(Debug, Clone)]
 pub struct PrAgentRequest {
@@ -1242,5 +1329,54 @@ esac
         let (text, truncated) = followup_guide_text("not json");
         assert!(truncated);
         assert_eq!(text, "not json");
+    }
+
+    // -- CHOMP-93: PR-Agent as a producer of record ----------------------
+
+    const PRODUCER_REVIEW_JSON: &str = r#"{"review":{
+        "summary": "One real panic on empty PORT.",
+        "key_issues_to_review": [
+            {"relevant_file": "src/parse.rs", "issue_header": "Possible Panic",
+             "issue_content": "The expect fires when PORT is unset.", "start_line": 5, "end_line": 7},
+            {"relevant_file": "src/main.rs", "issue_header": "Unchecked Default",
+             "issue_content": "Empty default flows into the strict parser."},
+            {"issue_header": "No File", "issue_content": "Skipped: no relevant_file."}
+        ],
+        "security_concerns": "No"}}"#;
+
+    #[test]
+    fn review_json_converts_key_issues_into_findings() {
+        let findings = findings_from_review_json(PRODUCER_REVIEW_JSON);
+        assert_eq!(findings.len(), 2, "the file-less issue is skipped");
+
+        let first = &findings[0];
+        assert_eq!(first.file, "src/parse.rs");
+        assert_eq!(first.line_start, 5);
+        assert_eq!(first.line_end, 7);
+        assert_eq!(first.title, "Possible Panic");
+        assert_eq!(first.description, "The expect fires when PORT is unset.");
+        assert_eq!(first.category, PR_AGENT_CATEGORY);
+        // PR-Agent assigns no severity: the provisional value is the
+        // lowest the Finding type carries; synthesis adjudication
+        // sets the real severity on the final finding.
+        assert_eq!(first.severity, Severity::Low);
+        assert_eq!(first.fix_focus_areas, vec!["src/parse.rs[5-7]".to_string()]);
+
+        // Absent lines default to 1/1.
+        let second = &findings[1];
+        assert_eq!(second.file, "src/main.rs");
+        assert_eq!(second.line_start, 1);
+        assert_eq!(second.line_end, 1);
+        assert_eq!(second.title, "Unchecked Default");
+    }
+
+    #[test]
+    fn review_json_conversion_is_total_on_bad_shapes() {
+        assert!(findings_from_review_json("not json").is_empty());
+        assert!(findings_from_review_json("{\"usage\":{}}").is_empty());
+        assert!(findings_from_review_json("{\"review\":{}}").is_empty());
+        assert!(findings_from_review_json(FOLLOWUP_REVIEW_JSON)
+            .iter()
+            .all(|finding| finding.line_start >= 1 && finding.line_end >= finding.line_start));
     }
 }

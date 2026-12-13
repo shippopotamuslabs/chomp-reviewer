@@ -86,6 +86,7 @@ pub fn synthesis_disposition(entry: &crate::synthesis::DecisionEntry) -> serde_j
     );
     fields.insert("producer".to_string(), serde_json::json!(entry.producer));
     fields.insert("cluster".to_string(), serde_json::json!(entry.cluster_id));
+    fields.insert("source".to_string(), serde_json::json!(entry.source));
     fields.insert(
         "disposition".to_string(),
         serde_json::json!(entry.disposition),

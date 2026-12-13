@@ -2,11 +2,16 @@
 //! synthesizer session.
 //!
 //! Pre-dedup (FRG-25, proposal §8.8) clusters producer findings from
-//! the three lens sessions on (same file, overlapping line range, same
-//! category). Clustering annotates; it deletes nothing: every member
-//! reaches the synthesizer tagged with its cluster ID and membership,
-//! so a clustering bug can only ever produce an unclustered union —
-//! always safe synthesizer input.
+//! the three lens sessions and the PR-Agent producer (CHOMP-93) on
+//! (same file, overlapping line range, same category) — with one
+//! exception: a PR-Agent candidate carries the producer category
+//! [`crate::pr_agent::PR_AGENT_CATEGORY`] instead of a defect class,
+//! so it clusters with a lens finding on the same file and range
+//! whatever that finding's category is. Clustering annotates; it
+//! deletes nothing: every member reaches the synthesizer tagged with
+//! its cluster ID, membership, and producer source, so a clustering
+//! bug can only ever produce an unclustered union — always safe
+//! synthesizer input.
 //!
 //! The synthesizer session (FRG-26, this module's second half) is its
 //! own pull-based `agent_core` session over the FRG-19 corrected
@@ -46,13 +51,33 @@ pub struct ClusteredFinding {
     pub finding: Finding,
     pub cluster_id: String,
     pub cluster_size: usize,
+    /// Producer provenance: the stage that produced this finding
+    /// (`correctness`, `structure`, `contract`, or `pr_agent`).
+    /// Carried into the synthesis prompt and the decision entries so
+    /// a merged final finding keeps every producer that fed it.
+    #[serde(default = "default_cluster_source")]
+    pub source: String,
+}
+
+fn default_cluster_source() -> String {
+    "lens".to_string()
+}
+
+/// One producer finding with its provenance, the input to
+/// [`cluster_producer_findings`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProducerFinding {
+    pub source: String,
+    pub finding: Finding,
 }
 
 /// Cluster producer findings without dropping or reordering any of
 /// them.
 ///
 /// Two findings share a cluster when their `file` strings are equal,
-/// their `category` strings are equal, and their inclusive
+/// their `category` strings are equal (or one of them is a PR-Agent
+/// candidate, which carries no defect class — see
+/// [`shares_cluster`]), and their inclusive
 /// `[line_start, line_end]` ranges overlap. Overlap is transitively
 /// closed (connected components): if A overlaps B and B overlaps C,
 /// all three share one cluster. Ranges touching at a shared line
@@ -65,7 +90,25 @@ pub struct ClusteredFinding {
 /// always equals the input multiset. Cluster IDs (`cluster-0001`,
 /// `cluster-0002`, …) are assigned in order of first appearance in the
 /// input: stable across reruns with no timestamps or randomness.
+#[cfg(test)]
 pub fn cluster_findings(findings: &[Finding]) -> Vec<ClusteredFinding> {
+    let producers: Vec<ProducerFinding> = findings
+        .iter()
+        .cloned()
+        .map(|finding| ProducerFinding {
+            source: default_cluster_source(),
+            finding,
+        })
+        .collect();
+    cluster_producer_findings(&producers)
+}
+
+/// Cluster producer findings with their provenance tags, without
+/// dropping or reordering any of them. Same clustering rule as
+/// [`cluster_findings`]; each member keeps its `source` so synthesis
+/// and the decision log can name the producer behind it.
+pub fn cluster_producer_findings(producers: &[ProducerFinding]) -> Vec<ClusteredFinding> {
+    let findings: Vec<Finding> = producers.iter().map(|p| p.finding.clone()).collect();
     let mut parent: Vec<usize> = (0..findings.len()).collect();
     for left in 0..findings.len() {
         for right in (left + 1)..findings.len() {
@@ -95,22 +138,29 @@ pub fn cluster_findings(findings: &[Finding]) -> Vec<ClusteredFinding> {
 
     roots
         .into_iter()
-        .zip(findings.iter().cloned())
-        .map(|(root, finding)| {
+        .zip(producers.iter())
+        .map(|(root, producer)| {
             let index = cluster_index[root].expect("every root is assigned an index");
             ClusteredFinding {
-                finding,
+                finding: producer.finding.clone(),
                 cluster_id: format!("cluster-{:04}", index + 1),
                 cluster_size: cluster_sizes[index],
+                source: producer.source.clone(),
             }
         })
         .collect()
 }
 
-/// Same file, same category, overlapping inclusive line range.
+/// Same file, overlapping inclusive line range, and the same
+/// category — except that a PR-Agent candidate (CHOMP-93) carries
+/// the producer category instead of a defect class, so it matches
+/// any category: an uncategorized report of the same lines is the
+/// duplicate dedup exists to fold into the lens finding.
 fn shares_cluster(left: &Finding, right: &Finding) -> bool {
     left.file == right.file
-        && left.category == right.category
+        && (left.category == right.category
+            || left.category == crate::pr_agent::PR_AGENT_CATEGORY
+            || right.category == crate::pr_agent::PR_AGENT_CATEGORY)
         && left.line_start <= right.line_end
         && right.line_start <= left.line_end
 }
@@ -172,7 +222,11 @@ pub struct SynthesisInputs<'a> {
     /// decision entries number producers (1-based).
     pub clustered: &'a [ClusteredFinding],
     /// The PR-Agent guide text, or `None` when the producer stood
-    /// down. Text evidence, equal standing — never decision entries.
+    /// down. Supplementary context for the PR-Agent producer's
+    /// findings, which ride in `clustered` as producers of record
+    /// (CHOMP-93) and get decision entries like every other
+    /// producer's findings; the guide text itself is context, not a
+    /// separate findings channel.
     pub pr_agent_guide: Option<&'a str>,
     /// The linked-ticket artifact text (D7), or `None` for no ticket.
     /// Quoted into the prompt as untrusted data, never instructions.
@@ -225,6 +279,10 @@ pub enum SynthesisOutcome {
 pub struct DecisionEntry {
     pub producer: usize,
     pub cluster_id: String,
+    /// Producer provenance of the producer finding (`correctness`,
+    /// `structure`, `contract`, or `pr_agent`), copied from its
+    /// cluster tag so the decision log names who produced it.
+    pub source: String,
     pub disposition: String,
     pub final_index: Option<usize>,
     pub reason: Option<String>,
@@ -560,6 +618,7 @@ struct PromptFinding<'a> {
     producer: usize,
     cluster_id: &'a str,
     cluster_size: usize,
+    source: &'a str,
     #[serde(flatten)]
     finding: &'a Finding,
 }
@@ -578,6 +637,7 @@ fn assemble_synthesis_opening(inputs: &SynthesisInputs<'_>) -> String {
             producer: index + 1,
             cluster_id: &member.cluster_id,
             cluster_size: member.cluster_size,
+            source: &member.source,
             finding: &member.finding,
         })
         .collect();
@@ -586,13 +646,15 @@ fn assemble_synthesis_opening(inputs: &SynthesisInputs<'_>) -> String {
 
     let mut out = String::from("# Clustered producer findings\n\nProducer N is element N of this array (1-based). Every producer needs exactly one decision entry.\n\n```json\n");
     out.push_str(&clustered_json);
-    out.push_str("\n```\n\n# PR-Agent guide (one producer's evidence, equal standing)\n\n");
+    out.push_str(
+        "\n```\n\n# PR-Agent guide (context for the PR-Agent producer's findings above)\n\n",
+    );
     match inputs.pr_agent_guide {
         Some(guide) if !guide.trim().is_empty() => {
             out.push_str(guide);
             out.push('\n');
         }
-        _ => out.push_str("(no PR-Agent guide — the producer stood down; see the decision log)\n"),
+        _ => out.push_str("(no PR-Agent guide — the producer stood down or reported no issues; see the decision log)\n"),
     }
     out.push_str("\n# Pull request diff\n\n```diff\n");
     out.push_str(inputs.diff_text);
@@ -659,8 +721,12 @@ struct RawDecision {
 /// final array; downgrades and drops carry reasons; every final
 /// finding is the target of at least one kept/merged entry (kept and
 /// merged findings are present); with zero producers the findings
-/// array must be empty (the PR-Agent guide is evidence, never an
-/// independent source of findings).
+/// array must be empty. A producer whose only source is PR-Agent
+/// counts in full (CHOMP-93): a final finding kept from a
+/// pr_agent-only producer reconciles exactly like a lens-kept one.
+/// The PR-Agent guide text, by contrast, is not a producer — it
+/// rides outside `clustered`, so guide text alone can never target a
+/// final finding.
 pub fn parse_synthesis_output(
     text: &str,
     clustered: &[ClusteredFinding],
@@ -765,6 +831,7 @@ pub fn parse_synthesis_output(
         decisions.push(DecisionEntry {
             producer: raw.producer,
             cluster_id: clustered[raw.producer - 1].cluster_id.clone(),
+            source: clustered[raw.producer - 1].source.clone(),
             disposition: raw.disposition.clone(),
             final_index,
             reason,
@@ -1695,8 +1762,11 @@ mod session_tests {
             );
         }
 
-        // Findings with zero producers fail: the guide is evidence,
-        // never an independent source of findings.
+        // Findings with zero producers fail: no producer can target
+        // them. (Updated for CHOMP-93: PR-Agent findings are now
+        // producers in `clustered` and CAN target a final finding —
+        // see pr_agent_only_producer_reconciles — but guide text
+        // alone, which never enters `clustered`, still cannot.)
         let error = parse_synthesis_output(&envelope(&valid_finding, ""), &[])
             .expect_err("findings with zero producers");
         assert!(
@@ -1723,6 +1793,88 @@ mod session_tests {
         assert_eq!(reconciled.decisions[0].cluster_id, pair[0].cluster_id);
         assert_eq!(reconciled.decisions[0].final_index, Some(1));
         assert_eq!(reconciled.decisions[1].disposition, "kept");
+    }
+
+    // -- CHOMP-93: PR-Agent as a producer of record ----------------------
+
+    fn pr_agent_finding(file: &str, start: u64, end: u64, title: &str) -> Finding {
+        let json = serde_json::json!({"review": {"key_issues_to_review": [{
+            "relevant_file": file,
+            "issue_header": title,
+            "issue_content": "PR-Agent reports a problem here.",
+            "start_line": start,
+            "end_line": end,
+        }]}});
+        let findings = crate::pr_agent::findings_from_review_json(&json.to_string());
+        assert_eq!(findings.len(), 1);
+        findings.into_iter().next().expect("one finding")
+    }
+
+    #[test]
+    fn pr_agent_candidate_clusters_with_overlapping_lens_finding() {
+        // The lens finding carries a defect-class category; the
+        // PR-Agent candidate carries the producer category. Same
+        // file, overlapping range: one cluster, both provenances.
+        let lens = producer(
+            "src/parse.rs",
+            5,
+            5,
+            "parse_port panics on empty PORT",
+            "lens description",
+        );
+        let pr_agent = pr_agent_finding("src/parse.rs", 4, 6, "Possible Panic");
+        let clustered = cluster_producer_findings(&[
+            ProducerFinding {
+                source: "correctness".to_string(),
+                finding: lens,
+            },
+            ProducerFinding {
+                source: "pr_agent".to_string(),
+                finding: pr_agent,
+            },
+        ]);
+        assert_eq!(clustered.len(), 2);
+        assert_eq!(clustered[0].cluster_id, clustered[1].cluster_id);
+        assert!(clustered.iter().all(|member| member.cluster_size == 2));
+        let sources: Vec<&str> = clustered.iter().map(|m| m.source.as_str()).collect();
+        assert_eq!(sources, vec!["correctness", "pr_agent"]);
+
+        // A non-overlapping PR-Agent candidate stays its own cluster.
+        let far = pr_agent_finding("src/parse.rs", 40, 42, "Elsewhere");
+        let clustered = cluster_producer_findings(&[
+            ProducerFinding {
+                source: "correctness".to_string(),
+                finding: producer("src/parse.rs", 5, 5, "lens", "lens description"),
+            },
+            ProducerFinding {
+                source: "pr_agent".to_string(),
+                finding: far,
+            },
+        ]);
+        assert_ne!(clustered[0].cluster_id, clustered[1].cluster_id);
+    }
+
+    #[test]
+    fn pr_agent_only_producer_reconciles() {
+        // A final finding whose only producer is pr_agent is
+        // accepted: the producer is in `clustered`, gets a decision
+        // entry, and its provenance lands on that entry.
+        let clustered = cluster_producer_findings(&[ProducerFinding {
+            source: "pr_agent".to_string(),
+            finding: pr_agent_finding("src/parse.rs", 5, 5, "Possible Panic"),
+        }]);
+        let text = format!(
+            r#"{{"summary": "One PR-Agent finding, kept.",
+                "findings": [{MERGED_FINDING}],
+                "decisions": [
+                    {{"producer": 1, "disposition": "kept", "final": 1}}
+                ]}}"#
+        );
+        let output =
+            parse_synthesis_output(&text, &clustered).expect("a pr_agent-only finding reconciles");
+        assert_eq!(output.findings.len(), 1);
+        assert_eq!(output.decisions.len(), 1);
+        assert_eq!(output.decisions[0].source, "pr_agent");
     }
 
     #[test]
@@ -1995,6 +2147,7 @@ mod session_tests {
         let entry = DecisionEntry {
             producer: 1,
             cluster_id: "cluster-0001".to_string(),
+            source: "pr_agent".to_string(),
             disposition: "kept".to_string(),
             final_index: Some(1),
             reason: None,
@@ -2003,6 +2156,7 @@ mod session_tests {
         assert_eq!(logged["kind"], "synthesis_disposition");
         assert_eq!(logged["producer"], 1);
         assert_eq!(logged["cluster"], "cluster-0001");
+        assert_eq!(logged["source"], "pr_agent");
         assert_eq!(logged["disposition"], "kept");
         assert_eq!(logged["final"], 1);
         assert!(logged.get("reason").is_none());

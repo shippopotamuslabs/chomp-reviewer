@@ -195,7 +195,7 @@ PR-Agent and the existing Python layer are neither: PR-Agent is an external inst
    - Thermos **structure** session (tools enabled)
    - Thermos **contract** session (tools enabled, new lens)
    - **PR-Agent** subprocess (once, deterministic; Section 8.6)
-   Each lens session ends by emitting findings in the existing Thermos JSON schema. PR-Agent emits its reviewer guide as text evidence.
+   Each lens session ends by emitting findings in the existing Thermos JSON schema. PR-Agent is a producer of record (CHOMP-93): the host converts each key issue in its structured review JSON into a candidate finding in the same schema (provisional Low severity, since PR-Agent assigns none; synthesis adjudication sets the real severity), and its guide text rides to synthesis as context for those findings.
 5. **Deterministic pre-dedup (host).** Exact and near duplicates (same file, overlapping line range, same category) are clustered before synthesis, so the synthesizer spends judgment on conflicts and quality, not on string matching. Clustering is recorded, not destructive: cluster members all reach the synthesizer.
 6. **Synthesis (session, tools enabled).** The synthesizer receives: the diff, all clustered findings, the PR-Agent guide, the ticket artifact (from FRG-6, when present), and the repo map. It may grep/read to adjudicate conflicts and verify relational claims, and may invoke `run_pr_agent` as a bounded follow-up (Section 8.6). It emits the final findings array plus a **decision entry for every producer finding it merged, downgraded, or dropped, with a reason**.
 7. **Hand-off (existing Python).** `master.py` consumes the final findings JSON and decision log, posts the consolidated review exactly as today (rollup + inline discussions), and writes `forge-recorded.json` in its current shape, so `verify.py` on later pushes is unaffected.
@@ -346,9 +346,9 @@ Each lens is an agent_core session constructed by the host with: a system prompt
 
 ### 8.6 PR-Agent integration
 
-PR-Agent's role changes from peer producer to instrument, in two moves:
+PR-Agent's role is peer producer, wired correctly, in two moves:
 
-**Move 1 — wire it correctly (deterministic run).** The host invokes PR-Agent once per review, unmodified, as a subprocess — but against the **real PR URL** through the GitHub provider rather than `--diff-file`, so `repo_context_files` functions for the first time. Forge's workflow config supplies `repo_context_files` (defaulting to the configured entry file) via the caller's `.pr_agent.toml` / Forge config mapping (Section 8.7), and `[artifacts]` injects the host-generated repo map as the pre-produced context file — the one static channel PR-Agent has, used for the one artifact the host can compute better than PR-Agent can guess. Its guide text is captured verbatim to `--out-pr-agent` and passed to synthesis as evidence, as in 1.x. Fail-soft as today: a PR-Agent failure records an outage and synthesis proceeds.
+**Move 1 — wire it correctly (deterministic run).** The host invokes PR-Agent once per review, unmodified, as a subprocess — but against the **real PR URL** through the GitHub provider rather than `--diff-file`, so `repo_context_files` functions for the first time. Forge's workflow config supplies `repo_context_files` (defaulting to the configured entry file) via the caller's `.pr_agent.toml` / Forge config mapping (Section 8.7), and `[artifacts]` injects the host-generated repo map as the pre-produced context file — the one static channel PR-Agent has, used for the one artifact the host can compute better than PR-Agent can guess. Its structured review JSON is captured verbatim to `--out-pr-agent`; at fan-out the host converts its key issues into candidate findings that enter the producer pool with `pr_agent` provenance, participate in pre-dedup clustering (folding into a lens finding on the same file and overlapping range), and can be kept by synthesis on their own — while the guide text also passes to synthesis as context for those findings. Fail-soft as today: a PR-Agent failure records an outage and synthesis proceeds.
 
 **Move 2 — bounded agentic follow-up (synthesizer tool).** The synthesizer session — and only it — gets a `run_pr_agent` tool: arguments are a code scope (file list) and a focus question; the host runs PR-Agent scoped accordingly and returns its guide text. Hard cap: **2 invocations per review** (Decision D6), enforced by the host. This preserves the original intuition — the orchestrating agent can ask PR-Agent for a second look at a specific area — without paying full-review overhead per chunk or fragmenting context across chunked runs as a normal mode. PR-Agent's own internal large-PR chunking remains its business.
 
@@ -385,7 +385,7 @@ Defaults: `entry_file = "AGENTS.md"`. An adopter whose house standard is a diffe
 
 - Merge clusters into single findings with combined evidence; resolve contradictions between producers by pulling the code — the adjudication must cite what it read.
 - Verify relational claims: a finding whose `citations` are absent and whose description asserts caller/callee facts is either verified (citations added) or downgraded/dropped with reason `unverified-claim`.
-- Weigh the PR-Agent guide as one producer's evidence, equal in standing to a lens, not senior to them.
+- Weigh PR-Agent's findings as one producer's findings, equal in standing to a lens, not senior to them; the guide text is context for those findings.
 - Apply severity calibration and the ticket-conformance context (FRG-7 artifact, when present) as today.
 - Emit the final findings array in the existing schema, and the **decision log**: one entry per producer finding with disposition (`kept`, `merged-into:<id>`, `downgraded:<reason>`, `dropped:<reason>`) — satisfying principle 6 mechanically, and giving `verify.py` and future debugging a complete audit trail.
 
@@ -613,7 +613,7 @@ Key source locations behind Section 5, for reviewers who want to re-derive the a
 ## Appendix B — Glossary
 
 - **Lens / Thermos lens:** a single-charter review session (correctness, structure, contract).
-- **Producer:** anything that emits findings or finding-evidence into synthesis: the three lenses and PR-Agent.
+- **Producer:** anything that emits findings into synthesis: the three lenses and PR-Agent.
 - **Synthesizer:** the final agent_core session that merges producer output into the consolidated review, with adjudication tools.
 - **Entry file:** the repository's root agent file (default `AGENTS.md`), the start of contract resolution.
 - **Contract channel:** the host's read path for the base-branch entry file, kept separate from the general repo tools.
