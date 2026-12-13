@@ -44,6 +44,49 @@ submodule's contents from this repo.
    (this bit us with v1.0.7: upstream showed only v1.0.6 until the tag
    was pushed, blocking consumers pinning `FORGE_REF`).
 6. Any other `push` still needs an explicit ask.
+7. After the change has merged and the release is published, bump the
+   consumer pins to the new tag (see "Pins" below). That work happens
+   in the consumer repos, not in this repo.
+
+## Pins — what the word means, and what to bump where
+
+A **consumer pin** lives in a consumer repo, not in chomp-reviewer.
+The file is `.github/workflows/chomp.yml` in that repo. A pin is
+3 occurrences of the same release tag, all changed together in one
+commit:
+
+1. the supply-chain comment line ("pinned to the vX.Y.Z release tag
+   of chomp-reviewer"),
+2. `uses: shippopotamuslabs/chomp-reviewer/.github/workflows/chomp-review.yml@vX.Y.Z`,
+3. `chomp_ref: vX.Y.Z` (in older caller files this third spot may be
+   spelled `forge_ref`).
+
+The CHANGELOG wording "bump both pins" means the `uses:` +
+`chomp_ref` pair; the verification count in the file is 3x the new
+tag and 0x the old tag.
+
+"Bump consumer pins to vX.Y.Z" means: open a separate PR in EACH
+consumer repo making exactly that change, and nothing else. It is
+never a commit in chomp-reviewer, and there is no pin to bump in
+chomp-reviewer itself for a release.
+
+Current consumers, all under `shippopotamuslabs`: `enclave`,
+`stratum`, `bloviate`, `shippopotamus-labs-site`, and `agent_core`.
+Manifest is not a consumer; never touch it for a pin bump.
+
+Merge rule for every bump PR: green required checks AND zero
+outstanding Chomp findings (read the inline verify verdicts, not
+just the consolidated rollup counts or a green chomp-review check).
+After merging, verify by reading `.github/workflows/chomp.yml`
+back on that repo's `main`: 3x new tag, 0x old tag.
+
+Two other uses of "pin" in this repo are NOT consumer pins, and
+neither is changed in a release bump:
+
+- the gospels submodule pin at `contracts/gospel/` (see "Gospels"
+  above) — bumped deliberately, as its own change;
+- the `FORGE_REF` default in `templates/chomp.gitlab-ci.yml` —
+  do not bump it per release (see "Conventions" below).
 
 ## Conventions
 
