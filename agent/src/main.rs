@@ -285,11 +285,17 @@ fn run_review(args: &ReviewArgs) -> Result<(), String> {
         timeout: timeouts.pr_agent,
     };
     let pr_agent_runner: fan_out::PrAgentRunner = Arc::new(pr_agent::run_pr_agent);
-    // Synthesis inputs captured before the fan-out move: the rendered
-    // repo map, and clones of the diff, contract, and executor the
+    // Synthesis inputs captured before the fan-out move: the
+    // directory-only repo map for the synthesis opening (CHOMP-92;
+    // the PR-Agent requests above and below keep the full per-file
+    // render, which rides to that subprocess as a file artifact),
+    // and clones of the diff, contract, and executor the
     // synthesizer session needs after the producers report. The
     // follow-up timeout is the PR-Agent stage budget.
-    let synthesis_repo_map = snapshot.repo_map.render();
+    let synthesis_repo_map = snapshot
+        .repo_map
+        .render_directory_map(&snapshot.changed_files);
+    let pr_agent_repo_map = snapshot.repo_map.render();
     let followup_timeout = timeouts.pr_agent;
     let result = fan_out::run_fan_out(fan_out::FanOutInputs {
         snapshot,
@@ -356,7 +362,7 @@ fn run_review(args: &ReviewArgs) -> Result<(), String> {
         pr_agent::PrAgentRequest {
             pr_url: args.pr_url.clone(),
             context_files: config.pr_agent_context_files.clone(),
-            repo_map: synthesis_repo_map.clone(),
+            repo_map: pr_agent_repo_map,
             entry_max_lines: config.entry_max_lines,
             timeout: followup_timeout,
         },

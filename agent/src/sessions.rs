@@ -463,7 +463,16 @@ fn assemble_opening_context(
         "\n# Repository map (head {})\n\n",
         snapshot.head_sha
     ));
-    out.push_str(&snapshot.repo_map.render());
+    // The opening carries the directory-only map, not the full
+    // per-file render: the per-file form grows with the repository
+    // (~470k characters on an Enclave-scale tree) and pushed every
+    // opening to the session ceiling (CHOMP-92). The full render
+    // still goes to the PR-Agent subprocess as a file artifact.
+    out.push_str(
+        &snapshot
+            .repo_map
+            .render_directory_map(&snapshot.changed_files),
+    );
     if let Some(section) = contract_section(contract) {
         out.push_str(&section);
     }
@@ -1160,6 +1169,116 @@ mod tests {
         assert!(
             !opening.contains("DIFF_MARKER_FILE_18"),
             "the last file's diff hunks stay out once the budget is spent"
+        );
+    }
+
+    #[test]
+    fn opening_map_is_directory_only_at_enclave_scale() {
+        // CHOMP-92: an Enclave-scale tree (thousands of files across
+        // hundreds of directories, deep Android-style paths) must
+        // open with the directory-only map, not the per-file render
+        // that pushed openings to the session ceiling.
+        let fixture = RepoFixture::new("dirmap-scale");
+        fixture.write("AGENTS.md", "# Fixture repo notes\n");
+        fixture.commit_all("base");
+
+        let mut entries = Vec::new();
+        for module in 0..80 {
+            let area = if module % 2 == 0 { "core" } else { "feature" };
+            for file in 0..25 {
+                entries.push(chomp::snapshot::RepoEntry {
+                    path: format!(
+                        "{area}/module-{module:02}/src/main/kotlin/com/example/app/module{module:02}/subpkg/File{file:02}.kt"
+                    ),
+                    size: 4_321,
+                });
+                entries.push(chomp::snapshot::RepoEntry {
+                    path: format!(
+                        "{area}/module-{module:02}/src/test/kotlin/com/example/app/module{module:02}/FileTest{file:02}.kt"
+                    ),
+                    size: 4_321,
+                });
+            }
+        }
+        entries.sort_by(|a, b| a.path.cmp(&b.path));
+        let changed_dir =
+            "core/module-00/src/main/kotlin/com/example/app/module00/subpkg".to_string();
+        let snapshot = Snapshot {
+            head_sha: "deadbeef".to_string(),
+            root: fixture.repo.clone(),
+            repo_map: chomp::snapshot::RepoMap {
+                head_sha: "deadbeef".to_string(),
+                total_files: entries.len(),
+                truncated: false,
+                entries,
+            },
+            changed_files: vec![chomp::snapshot::ChangedFile {
+                path: format!("{changed_dir}/File00.kt"),
+                change: ChangeKind::Modified,
+            }],
+        };
+        assert!(
+            snapshot.repo_map.render().len() > 300_000,
+            "the fixture's per-file render is Enclave-scale (got {} chars)",
+            snapshot.repo_map.render().len()
+        );
+        let executor = executor_for(&snapshot);
+
+        let opening = assemble_opening_context(&snapshot, "", &absent_contract(), &executor);
+        let map_section = opening
+            .split("# Repository map")
+            .nth(1)
+            .expect("opening carries a repository map section");
+
+        // The design bound: the whole map section stays in the low
+        // thousands of characters on a 4,000-file tree.
+        assert!(
+            map_section.chars().count() < 16_000,
+            "the directory map section stays within its design size (got {} chars)",
+            map_section.chars().count()
+        );
+        // No byte sizes anywhere in the section.
+        assert!(
+            !map_section.contains("4321"),
+            "no byte sizes:\n{map_section}"
+        );
+        // Base-map directory lines never go past the depth cap.
+        let base = map_section
+            .split("Files in directories containing changed files:")
+            .next()
+            .expect("base map present");
+        for line in base.lines() {
+            let Some((dir, _)) = line.split_once(" (") else {
+                continue;
+            };
+            if dir == "." {
+                continue;
+            }
+            assert!(
+                dir.split('/').count() <= chomp::snapshot::OPENING_MAP_DEPTH,
+                "directory line past the depth cap: {line}"
+            );
+        }
+        assert!(
+            base.contains("list_dir tool can explore any directory"),
+            "the exploration note rides in the opening"
+        );
+        // No per-file lines outside the changed directory's listing:
+        // an untouched module's files never appear as paths.
+        assert!(
+            !map_section.contains(
+                "feature/module-01/src/main/kotlin/com/example/app/module01/subpkg/File00.kt"
+            ),
+            "untouched directories contribute counts only"
+        );
+        // The changed directory's full listing rides, paths only.
+        assert!(
+            map_section.contains(&format!("  {changed_dir}/File24.kt")),
+            "changed directory files are listed:\n{map_section}"
+        );
+        assert!(
+            map_section.contains("core/module-00 (50 files)"),
+            "recursive module counts ride in the base map"
         );
     }
 
