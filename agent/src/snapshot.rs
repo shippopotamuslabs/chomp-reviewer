@@ -90,13 +90,136 @@ pub struct RepoMap {
     pub truncated: bool,
 }
 
+/// Depth, in path segments, of the directory structure shown by
+/// [`RepoMap::render_directory_map`]. Three segments lands on
+/// module boundaries in a generic repo layout — the top level,
+/// grouped areas (`core/<area>`, `feature/<module>`,
+/// `packages/<pkg>`, `services/<service>`), and one segment of
+/// structure inside a module — without descending into per-package
+/// or per-source-set ceremony directories. The changed-file
+/// listings in the same rendering carry the full paths of the
+/// directories a change actually touches, and the session's
+/// `list_dir` tool explores anything deeper on demand.
+pub const OPENING_MAP_DEPTH: usize = 3;
+
+/// Hard character backstop for [`RepoMap::render_directory_map`].
+/// The depth cap keeps real repos in the low thousands of
+/// characters; this is only a safety net for pathological trees
+/// (very many top-level modules), cut at a line boundary with a
+/// note naming the cut.
+pub const MAX_OPENING_MAP_CHARS: usize = 128_000;
+
 impl RepoMap {
     /// Plain-text rendering for prompt-shaped consumption: one
     /// `path (size)` line per entry, each line newline-terminated.
+    /// This full per-file form is the PR-Agent subprocess artifact
+    /// (written to a file, not a prompt); session openings use
+    /// [`RepoMap::render_directory_map`] instead.
     pub fn render(&self) -> String {
         let mut out = String::new();
         for entry in &self.entries {
             out.push_str(&format!("{} ({})\n", entry.path, entry.size));
+        }
+        out
+    }
+
+    /// Directory-only rendering for session openings (CHOMP-92).
+    ///
+    /// The per-file [`RepoMap::render`] grows with the repository:
+    /// on an Enclave-scale tree it is ~470k characters, which pushed
+    /// every lens opening to the session engine's ceiling and killed
+    /// all producers with a pipeline compaction failure. This form
+    /// gives the lay of the land instead:
+    ///
+    /// - one line per directory down to [`OPENING_MAP_DEPTH`] path
+    ///   segments, carrying its recursive file count — no per-file
+    ///   lines, no byte sizes;
+    /// - a note that the structure continues past the shown depth
+    ///   and the `list_dir` tool can explore any directory;
+    /// - then, for each directory containing at least one changed
+    ///   file, the full list of file paths in that directory
+    ///   (paths only), so a lens sees its actual work area without
+    ///   a tool call.
+    ///
+    /// The whole rendering rides under the
+    /// [`MAX_OPENING_MAP_CHARS`] backstop: past it, lines are cut
+    /// at a line boundary and a trailing note names how many lines
+    /// are shown of how many.
+    pub fn render_directory_map(&self, changed_files: &[ChangedFile]) -> String {
+        use std::collections::BTreeMap;
+
+        // Recursive counts per shown directory. A file at the repo
+        // root counts toward `.` only; any other file counts toward
+        // every ancestor up to the depth cap.
+        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+        for entry in &self.entries {
+            let parts: Vec<&str> = entry.path.split('/').collect();
+            let dirs = &parts[..parts.len().saturating_sub(1)];
+            if dirs.is_empty() {
+                *counts.entry(".".to_string()).or_insert(0) += 1;
+                continue;
+            }
+            for depth in 1..=dirs.len().min(OPENING_MAP_DEPTH) {
+                *counts.entry(dirs[..depth].join("/")).or_insert(0) += 1;
+            }
+        }
+
+        let mut lines: Vec<String> = Vec::new();
+        for (dir, count) in &counts {
+            lines.push(format!(
+                "{dir} ({count} file{})\n",
+                if *count == 1 { "" } else { "s" }
+            ));
+        }
+        lines.push(format!(
+            "(directory structure shown to depth {OPENING_MAP_DEPTH}; \
+             the list_dir tool can explore any directory beyond the shown depth)\n"
+        ));
+
+        // Full file listing for each directory a changed file sits
+        // in, in sorted directory order, paths only.
+        let mut changed_dirs: Vec<&str> = changed_files
+            .iter()
+            .map(|changed| match changed.path.rfind('/') {
+                Some(index) => &changed.path[..index],
+                None => "",
+            })
+            .collect();
+        changed_dirs.sort_unstable();
+        changed_dirs.dedup();
+        if !changed_dirs.is_empty() {
+            lines.push("\nFiles in directories containing changed files:\n".to_string());
+            for dir in changed_dirs {
+                let label = if dir.is_empty() { "." } else { dir };
+                lines.push(format!("\n{label}:\n"));
+                for entry in &self.entries {
+                    let parent = match entry.path.rfind('/') {
+                        Some(index) => &entry.path[..index],
+                        None => "",
+                    };
+                    if parent == dir {
+                        lines.push(format!("  {}\n", entry.path));
+                    }
+                }
+            }
+        }
+
+        let total_lines = lines.len();
+        let mut out = String::new();
+        let mut shown = 0usize;
+        for line in &lines {
+            if shown > 0 && out.chars().count() + line.chars().count() > MAX_OPENING_MAP_CHARS {
+                break;
+            }
+            out.push_str(line);
+            shown += 1;
+        }
+        if shown < total_lines {
+            out.push_str(&format!(
+                "(repository map truncated by the opening-context size budget: \
+                 {shown} of {total_lines} lines shown; \
+                 the list_dir and grep tools can explore the rest)\n"
+            ));
         }
         out
     }
@@ -679,6 +802,128 @@ mod tests {
         assert_eq!(map.entries[1].size, 4);
         assert_eq!(map.total_files, 2);
         fs::remove_dir_all(&root).expect("clean temp dir");
+    }
+
+    // -- directory map (session openings, CHOMP-92) -------------------------
+
+    fn map_of(paths: &[&str]) -> RepoMap {
+        RepoMap {
+            head_sha: "sha".to_string(),
+            entries: paths
+                .iter()
+                .map(|path| RepoEntry {
+                    path: path.to_string(),
+                    size: 4321,
+                })
+                .collect(),
+            total_files: paths.len(),
+            truncated: false,
+        }
+    }
+
+    fn changed(path: &str) -> ChangedFile {
+        ChangedFile {
+            path: path.to_string(),
+            change: ChangeKind::Modified,
+        }
+    }
+
+    #[test]
+    fn directory_map_counts_recursively_to_module_depth_only() {
+        let map = map_of(&[
+            "README.md",
+            "app/src/main/App.kt",
+            "core/ui/src/main/Button.kt",
+            "core/ui/src/main/Card.kt",
+            "core/ui/src/test/ButtonTest.kt",
+            "core/data/src/main/Repo.kt",
+            "feature/chat/src/main/Chat.kt",
+        ]);
+        let rendered = map.render_directory_map(&[]);
+        // Recursive counts at every shown ancestor, depth capped at
+        // OPENING_MAP_DEPTH segments: no src/main ceremony lines.
+        for line in [
+            ". (1 file)",
+            "app (1 file)",
+            "app/src (1 file)",
+            "app/src/main (1 file)",
+            "core (4 files)",
+            "core/data (1 file)",
+            "core/ui (3 files)",
+            "core/ui/src (3 files)",
+            "feature (1 file)",
+            "feature/chat (1 file)",
+        ] {
+            assert!(rendered.contains(line), "missing '{line}' in:\n{rendered}");
+        }
+        assert!(
+            !rendered.contains("core/ui/src/main"),
+            "nothing below the depth cap:\n{rendered}"
+        );
+        // No per-file lines and no byte sizes anywhere.
+        assert!(!rendered.contains("Button.kt"), "{rendered}");
+        assert!(!rendered.contains("4321"), "{rendered}");
+        // The exploration note names the way deeper.
+        assert!(
+            rendered.contains("list_dir tool can explore any directory"),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn directory_map_lists_files_only_in_changed_directories() {
+        let map = map_of(&[
+            "core/ui/src/main/Button.kt",
+            "core/ui/src/main/Card.kt",
+            "core/data/src/main/Repo.kt",
+        ]);
+        let rendered = map.render_directory_map(&[changed("core/ui/src/main/Button.kt")]);
+        // The changed directory's full listing rides, paths only.
+        assert!(
+            rendered.contains("  core/ui/src/main/Button.kt\n"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("  core/ui/src/main/Card.kt\n"),
+            "{rendered}"
+        );
+        // The untouched directory contributes only its count line.
+        assert!(
+            !rendered.contains("  core/data/src/main/Repo.kt"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("core/data (1 file)"), "{rendered}");
+        assert!(!rendered.contains("4321"), "no byte sizes:\n{rendered}");
+    }
+
+    #[test]
+    fn directory_map_backstop_cuts_at_a_line_boundary_with_a_note() {
+        // Enough distinct module directories to blow the char
+        // backstop: ~40 chars per line needs >3,200 directories.
+        let mut entries = Vec::new();
+        for module in 0..4_000 {
+            entries.push(RepoEntry {
+                path: format!("packages/module-{module:04}/src/main/File.kt"),
+                size: 1,
+            });
+        }
+        let map = RepoMap {
+            head_sha: "sha".to_string(),
+            total_files: entries.len(),
+            truncated: false,
+            entries,
+        };
+        let rendered = map.render_directory_map(&[]);
+        assert!(
+            rendered.contains("repository map truncated by the opening-context size budget"),
+            "the cut is noted"
+        );
+        assert!(rendered.contains("of "), "the note names the cut");
+        assert!(
+            rendered.chars().count() <= MAX_OPENING_MAP_CHARS + 512,
+            "the rendering stays at the backstop (got {} chars)",
+            rendered.chars().count()
+        );
     }
 
     // -- diff parsing -------------------------------------------------------
