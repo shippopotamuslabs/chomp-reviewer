@@ -435,6 +435,15 @@ fn assemble_opening_context(
             ChangeKind::Renamed { from } => format!("renamed from {from}"),
         };
         out.push_str(&format!("\n## {} ({kind})\n\n", changed.path));
+        if let Some(pattern) = &changed.excluded_by {
+            // CHOMP-94: the repository's .chompignore excluded this
+            // file; its contents are not embedded and no content
+            // budget is spent. The file stays fetchable via read_file.
+            out.push_str(&format!(
+                "(full contents omitted: excluded from review by this repository's .chompignore, pattern '{pattern}'; the read_file tool can fetch this file if needed)\n"
+            ));
+            continue;
+        }
         match read_full_file(executor, &changed.path) {
             Some(contents) if contents.is_empty() => out.push_str("(empty file)\n"),
             Some(contents) => {
@@ -950,6 +959,48 @@ mod tests {
     }
 
     #[test]
+    fn opening_context_omits_contents_of_chompignore_excluded_files() {
+        // CHOMP-94: a changed file carrying an exclusion marker gets
+        // its header and the omission note in the opening, never its
+        // contents; a normal changed file in the same opening still
+        // embeds in full.
+        let fixture = RepoFixture::new("chompignore");
+        fixture.write("AGENTS.md", "# Fixture repo notes\n");
+        fixture.write("src/schema.json", "{ \"body\": \"SCHEMA_BODY_MARKER\" }\n");
+        fixture.write("src/code.rs", "// CODE_BODY_MARKER\n");
+        fixture.commit_all("base");
+        fixture.write(
+            "src/schema.json",
+            "{ \"body\": \"SCHEMA_BODY_MARKER\", \"v\": 2 }\n",
+        );
+        fixture.write("src/code.rs", "// CODE_BODY_MARKER v2\n");
+        fixture.write_diff();
+        let mut snapshot = fixture.snapshot();
+        for changed in &mut snapshot.changed_files {
+            if changed.path == "src/schema.json" {
+                changed.excluded_by = Some("**/schemas/**".to_string());
+            }
+        }
+        let executor = executor_for(&snapshot);
+
+        // Empty diff text: this test judges the changed-files section
+        // alone (the filtered diff's hunks are gone by construction).
+        let opening = assemble_opening_context(&snapshot, "", &absent_contract(), &executor);
+
+        assert!(opening.contains("## src/schema.json (modified)"));
+        assert!(opening.contains(
+            "(full contents omitted: excluded from review by this repository's \
+             .chompignore, pattern '**/schemas/**'; the read_file tool can \
+             fetch this file if needed)"
+        ));
+        assert!(
+            !opening.contains("SCHEMA_BODY_MARKER"),
+            "excluded file contents must not ride in the opening"
+        );
+        assert!(opening.contains("CODE_BODY_MARKER"), "control file embeds");
+    }
+
+    #[test]
     fn opening_context_truncates_an_oversized_file() {
         // CHOMP-89: one huge changed file must not push the whole
         // file into the opening context; the per-file cap cuts it
@@ -1215,6 +1266,7 @@ mod tests {
             changed_files: vec![chomp::snapshot::ChangedFile {
                 path: format!("{changed_dir}/File00.kt"),
                 change: ChangeKind::Modified,
+                excluded_by: None,
             }],
         };
         assert!(
