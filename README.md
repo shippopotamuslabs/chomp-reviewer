@@ -171,6 +171,27 @@ Every adopter-visible setting on the 2.0 path, defaults verified against the shi
 
 Deliberately not knobs: Chomp always runs the full fan-out (every lens, every review), the workflow ceiling stays 45 minutes, and the per-stage budgets above sit under it with room for the `chomp` build. Tuning of these defaults against shadow measurements is pending — the values above are the as-shipped ones, not tuned recommendations.
 
+## Excluding generated files: `.chompignore`
+
+A repository can carry a `.chompignore` file at its root listing paths Chomp should not spend review on. The case for it is generated files whose diff is pure noise: Enclave PR #336 changed 3,005 lines against the 2,000-line review limit, and 2,908 of them were one regenerated Room schema JSON. The size gate refused the PR and no review ran, over 97 lines of real change.
+
+The format is gitignore-style, one pattern per line:
+
+```
+# Room's exported schemas are generated from the entities.
+**/schemas/**
+```
+
+The supported subset: blank lines and `#` comments are skipped; `*` and `?` match within one path segment; `**` as a whole segment matches zero or more segments; a pattern with no slash matches the basename at any depth; a pattern with a slash (a leading `/` counts and is stripped) matches from the repository root; a trailing `/` names a directory and excludes everything under it; a leading `!` negates a pattern, and the last matching pattern wins. Character classes and backslash escapes are not supported.
+
+Three rules govern how it applies:
+
+- **The base branch governs.** The workflow reads `.chompignore` at the pull request's base SHA, never at the PR head — the same rule as the contract documents above. A PR cannot exclude its own code from review by editing the file it is reviewed under. Land the `.chompignore` change first; later PRs pick it up.
+- **One choke point.** The workflow filters `mr.diff` immediately after fetching it, before the size gate and every producer. An excluded file's diff section keeps its header block, loses its hunks, and gains one marker line: `chompignore: excluded by pattern '<pattern>' (<n> changed lines omitted)`. Excluded lines do not count toward `max_diff_lines`, and no producer sees the hunks. Post-merge range review applies the same filter, reading the patterns from the range's base commit, and records the exclusions in its metadata.
+- **Excluded from the push, not from reach.** On the 2.0 path the engine reads the marker, notes the exclusion in each lens opening instead of embedding the file's contents, and spends no context budget on it. The file itself stays in the checkout, so a lens can still fetch it with `read_file` when it actually matters.
+
+No `.chompignore` on the base means no exclusions: the diff passes through untouched and the review proceeds exactly as before.
+
 ## Writing a contract Chomp can use
 
 The 2.0 contract lens reads the consumer repo's agent file the way a new team member would: entry file first (`AGENTS.md` by default), routing table when the file is long, then the linked contract documents. What makes a repo review well:
