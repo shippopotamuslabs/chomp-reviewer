@@ -2,11 +2,14 @@
 """
 Shared OpenRouter API client for Forge CI jobs.
 
-Both thermos.py and master.py use this to call the OpenRouter chat completions API.
+thermos.py, master.py, and verify.py use this to call the OpenRouter
+chat completions API. Failures raise RuntimeError (429s after retries);
+callers decide whether that is fatal (producers) or per-item (verify).
 """
 import json
 import os
 import sys
+import time
 import urllib.request
 import urllib.error
 
@@ -19,8 +22,48 @@ def get_model():
     return model
 
 
+# 429s are routine on the free model tier (sequential verify calls hit
+# the per-minute cap mid-run). Retry with exponential backoff instead of
+# failing the call — and never sys.exit: callers that loop per item
+# (verify.py) catch Exception to skip one item and continue, which a
+# process exit bypasses, silently dropping every remaining thread
+# (CHOMP-95).
+RATE_LIMIT_MAX_ATTEMPTS = 5
+RATE_LIMIT_BASE_DELAY_SECONDS = 2.0
+RATE_LIMIT_MAX_DELAY_SECONDS = 60.0
+
+
+def _retry_after_seconds(error):
+    """Retry-After header as seconds, or None when absent/unparseable."""
+    try:
+        value = error.headers.get("Retry-After") if error.headers else None
+    except Exception:
+        return None
+    if value is None:
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _rate_limit_delay(attempt, error):
+    """Backoff for retry `attempt` (0-based), honoring Retry-After."""
+    delay = min(RATE_LIMIT_BASE_DELAY_SECONDS * (2 ** attempt),
+                RATE_LIMIT_MAX_DELAY_SECONDS)
+    retry_after = _retry_after_seconds(error)
+    if retry_after is not None:
+        delay = max(delay, min(retry_after, RATE_LIMIT_MAX_DELAY_SECONDS))
+    return delay
+
+
 def call_openrouter(api_key, model, prompt, max_tokens=16000):
-    """Call OpenRouter chat completions API. Returns the response content."""
+    """Call OpenRouter chat completions API. Returns the response content.
+
+    Raises RuntimeError on failure. HTTP 429 responses are retried with
+    exponential backoff (honoring Retry-After) up to
+    RATE_LIMIT_MAX_ATTEMPTS total attempts before raising.
+    """
     url = "https://openrouter.ai/api/v1/chat/completions"
     data = {
         "model": model,
@@ -28,24 +71,35 @@ def call_openrouter(api_key, model, prompt, max_tokens=16000):
         "max_tokens": max_tokens,
         "temperature": 0.1,
     }
-    req = urllib.request.Request(
-        url,
-        data=json.dumps(data).encode(),
-        headers={
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {api_key}",
-            "HTTP-Referer": "https://gitlab.com/browntown.development-group/stratum",
-            "X-Title": "Chomp Code Reviewer",
-        },
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=300) as resp:
-            result = json.load(resp)
-            return result["choices"][0]["message"]["content"]
-    except urllib.error.HTTPError as e:
-        body = e.read().decode()[:2000]
-        print(f"ERROR: OpenRouter API call failed: HTTP {e.code}: {body}", file=sys.stderr)
-        sys.exit(1)
-    except Exception as e:
-        print(f"ERROR: OpenRouter API call failed: {e}", file=sys.stderr)
-        sys.exit(1)
+    for attempt in range(RATE_LIMIT_MAX_ATTEMPTS):
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(data).encode(),
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {api_key}",
+                "HTTP-Referer": "https://gitlab.com/browntown.development-group/stratum",
+                "X-Title": "Chomp Code Reviewer",
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=300) as resp:
+                result = json.load(resp)
+                return result["choices"][0]["message"]["content"]
+        except urllib.error.HTTPError as e:
+            try:
+                body = e.read().decode()[:2000]
+            except Exception:
+                body = ""
+            if e.code == 429 and attempt + 1 < RATE_LIMIT_MAX_ATTEMPTS:
+                delay = _rate_limit_delay(attempt, e)
+                print(f"WARNING: OpenRouter rate limited (HTTP 429), "
+                      f"retrying in {delay:g}s "
+                      f"(attempt {attempt + 2}/{RATE_LIMIT_MAX_ATTEMPTS}): "
+                      f"{body}", file=sys.stderr)
+                time.sleep(delay)
+                continue
+            raise RuntimeError(
+                f"OpenRouter API call failed: HTTP {e.code}: {body}") from e
+        except Exception as e:
+            raise RuntimeError(f"OpenRouter API call failed: {e}") from e

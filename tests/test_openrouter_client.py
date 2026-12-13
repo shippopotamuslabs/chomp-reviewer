@@ -1,0 +1,140 @@
+#!/usr/bin/env python3
+"""Regression tests for .forge/openrouter_client.py failure handling.
+
+Bug (CHOMP-95): call_openrouter caught every failure and called
+sys.exit(1). verify.py wraps the call in ``except Exception`` expecting
+to skip one discussion and continue with the rest, but SystemExit is not
+an Exception, so a single transient OpenRouter failure (a 429 on the
+free model tier mid-run) killed the whole verify process — every thread
+after it in the loop silently got no verdict on that push.
+
+Fix: raise RuntimeError instead of exiting, and retry HTTP 429 with
+exponential backoff (honoring Retry-After) before raising.
+
+Run: python3 -m unittest discover -s tests -v
+"""
+import email.message
+import importlib.util
+import io
+import json
+import os
+import unittest
+import urllib.error
+from unittest import mock
+
+
+def _load_client():
+    here = os.path.dirname(os.path.abspath(__file__))
+    path = os.path.join(here, "..", ".forge", "openrouter_client.py")
+    spec = importlib.util.spec_from_file_location("openrouter_client", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+client = _load_client()
+
+
+def _http_error(code, body=b"rate limited", retry_after=None):
+    headers = email.message.Message()
+    if retry_after is not None:
+        headers["Retry-After"] = str(retry_after)
+    return urllib.error.HTTPError(
+        "https://openrouter.ai/api/v1/chat/completions", code, "error",
+        headers, io.BytesIO(body))
+
+
+def _success(content="ok"):
+    payload = {"choices": [{"message": {"content": content}}]}
+    return io.BytesIO(json.dumps(payload).encode())
+
+
+class _FakeUrlopen:
+    """urlopen stand-in replaying a scripted list of outcomes.
+
+    Each outcome is either a response (returned) or an exception instance
+    or zero-arg factory (raised). Counts calls.
+    """
+
+    def __init__(self, outcomes):
+        self.outcomes = list(outcomes)
+        self.calls = 0
+
+    def __call__(self, req, timeout=None):
+        self.calls += 1
+        outcome = self.outcomes.pop(0)
+        if callable(outcome):
+            outcome = outcome()
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return outcome
+
+
+class CallOpenrouterTest(unittest.TestCase):
+    def _run_with(self, fake, sleeps):
+        with mock.patch.object(client.urllib.request, "urlopen", fake), \
+                mock.patch.object(client.time, "sleep", sleeps.append):
+            return client.call_openrouter("KEY", "model", "prompt")
+
+    def test_success_first_try(self):
+        sleeps = []
+        fake = _FakeUrlopen([_success("hello")])
+        result = self._run_with(fake, sleeps)
+        self.assertEqual(result, "hello")
+        self.assertEqual(fake.calls, 1)
+        self.assertEqual(sleeps, [])
+
+    def test_429_retries_with_exponential_backoff_then_succeeds(self):
+        sleeps = []
+        fake = _FakeUrlopen([
+            lambda: _http_error(429),
+            lambda: _http_error(429),
+            _success("after retry"),
+        ])
+        result = self._run_with(fake, sleeps)
+        self.assertEqual(result, "after retry")
+        self.assertEqual(fake.calls, 3)
+        self.assertEqual(sleeps, [2.0, 4.0])
+
+    def test_429_honors_retry_after_header(self):
+        sleeps = []
+        fake = _FakeUrlopen([
+            lambda: _http_error(429, retry_after=10),
+            _success(),
+        ])
+        result = self._run_with(fake, sleeps)
+        self.assertEqual(result, "ok")
+        self.assertEqual(fake.calls, 2)
+        self.assertEqual(sleeps, [10.0])
+
+    def test_persistent_429_raises_runtime_error_after_max_attempts(self):
+        # RuntimeError, not SystemExit: verify.py's per-discussion
+        # ``except Exception`` must be able to catch this and move on.
+        sleeps = []
+        fake = _FakeUrlopen(
+            [lambda: _http_error(429)] * client.RATE_LIMIT_MAX_ATTEMPTS)
+        with self.assertRaises(RuntimeError) as caught:
+            self._run_with(fake, sleeps)
+        self.assertIn("429", str(caught.exception))
+        self.assertEqual(fake.calls, client.RATE_LIMIT_MAX_ATTEMPTS)
+        self.assertEqual(len(sleeps), client.RATE_LIMIT_MAX_ATTEMPTS - 1)
+
+    def test_non_429_http_error_raises_immediately(self):
+        sleeps = []
+        fake = _FakeUrlopen([lambda: _http_error(500, b"boom")])
+        with self.assertRaises(RuntimeError) as caught:
+            self._run_with(fake, sleeps)
+        self.assertIn("500", str(caught.exception))
+        self.assertEqual(fake.calls, 1)
+        self.assertEqual(sleeps, [])
+
+    def test_network_error_raises_runtime_error_not_system_exit(self):
+        fake = _FakeUrlopen(
+            [urllib.error.URLError("connection refused")])
+        with self.assertRaises(RuntimeError):
+            self._run_with(fake, [])
+        self.assertEqual(fake.calls, 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
