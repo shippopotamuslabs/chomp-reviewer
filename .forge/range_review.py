@@ -47,6 +47,7 @@ import subprocess
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import chompignore
 import digest
 import size_gate
 
@@ -183,6 +184,21 @@ def synthetic_size_finding(base, head, changed_lines, file_count, max_lines):
     }
 
 
+def load_base_patterns(repo, base_sha):
+    """The .chompignore patterns at the range base commit (CHOMP-94).
+
+    Read from the base, never from a landing in the range: a commit
+    must not be able to weaken the review configuration that governs
+    it. An absent file (or an unreadable one) means no patterns.
+    """
+    out = subprocess.run(
+        ["git", "-C", repo, "show", base_sha + ":.chompignore"],
+        capture_output=True, text=True)
+    if out.returncode != 0:
+        return []
+    return chompignore.parse_patterns(out.stdout)
+
+
 def prepare(repo, base, head, max_lines):
     """Prepare a range. Returns (meta, diff_text, findings_or_None).
 
@@ -193,10 +209,16 @@ def prepare(repo, base, head, max_lines):
     base_sha = resolve_commit(repo, base)
     direct, merges = direct_landings(repo, base_sha, head_sha)
 
+    patterns = load_base_patterns(repo, base_sha)
+
     direct_commits = []
     diff_parts = []
+    excluded_files = []
     for commit in direct:
         summary, diff_text = summarize_commit(repo, commit["sha"])
+        if patterns:
+            diff_text, excluded = chompignore.filter_diff(diff_text, patterns)
+            excluded_files.extend(excluded)
         diff_parts.append(diff_text)
         direct_commits.append({
             "sha": commit["sha"],
@@ -220,6 +242,7 @@ def prepare(repo, base, head, max_lines):
         "file_count": file_count,
         "max_diff_lines": max_lines,
         "over_cap": over_cap,
+        "excluded_files": excluded_files,
     }
     if not direct:
         return meta, diff_text, []

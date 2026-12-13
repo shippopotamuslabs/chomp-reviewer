@@ -212,5 +212,48 @@ class MainTest(unittest.TestCase):
         self.assertEqual(rc, 2)
 
 
+class ChompignoreRangeTest(unittest.TestCase):
+    """CHOMP-94: a base carrying .chompignore filters the range diff."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.repo = self.tmp.name
+        _git(self.repo, "init", "-q", "-b", "main")
+        _git(self.repo, "config", "user.email", "t@example.com")
+        _git(self.repo, "config", "user.name", "Test")
+        self.base = _commit(
+            self.repo,
+            {".chompignore": "**/schemas/**\n", "base.txt": "base\n"},
+            "base with .chompignore")
+        schema = "".join(f"schema line {i}\n" for i in range(50))
+        self.landing = _commit(
+            self.repo,
+            {"core/data/schemas/8.json": schema,
+             "src/lib.rs": "pub fn handle() {}\n"},
+            "landing with a generated schema")
+
+    def test_base_chompignore_filters_schema_and_records_meta(self):
+        meta, diff_text, findings = range_review.prepare(
+            self.repo, self.base, self.landing, 2000)
+        self.assertIsNone(findings)  # producers run
+        self.assertNotIn("schema line 0", diff_text)
+        self.assertIn("chompignore: excluded by pattern '**/schemas/**' "
+                      "(50 changed lines omitted)", diff_text)
+        self.assertIn("pub fn handle", diff_text)
+        self.assertEqual(meta["excluded_files"], [{
+            "path": "core/data/schemas/8.json",
+            "pattern": "**/schemas/**",
+            "changed_lines": 50,
+        }])
+        # Changed lines are measured on the filtered diff.
+        self.assertEqual(meta["changed_lines"], 1)
+
+    def test_no_chompignore_at_base_records_no_exclusions(self):
+        meta, _diff, _findings = range_review.prepare(
+            self.repo, self.landing, self.landing, 2000)
+        self.assertEqual(meta["excluded_files"], [])
+
+
 if __name__ == "__main__":
     unittest.main()

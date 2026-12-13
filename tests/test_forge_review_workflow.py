@@ -304,5 +304,32 @@ class SizeGateWorkflowTest(unittest.TestCase):
         self.assertIn("max_diff_lines", _read(README))
 
 
+class ChompignoreWorkflowTest(unittest.TestCase):
+    """CHOMP-94: .chompignore filtering runs on mr.diff right after
+    the fetch, before the size gate and every producer, and reads its
+    patterns from the PR's base sha, never the head."""
+
+    def test_chompignore_step_shape(self):
+        steps = _steps(_read(WORKFLOW))
+        found = [b for n, b in steps if n == "Apply .chompignore exclusions"]
+        self.assertEqual(len(found), 1, "expected exactly one chompignore step")
+        body = found[0]
+        self.assertIn("python3 .forge/chompignore.py", body)
+        self.assertIn('--base-ref "$BASE_REF"', body)
+        self.assertIn(
+            "BASE_REF: ${{ github.event.pull_request.base.sha }}", body)
+        self.assertIn(
+            "GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}", body)
+        self.assertNotIn("pull_request.head.sha", body)
+
+    def test_chompignore_runs_after_fetch_before_size_gate(self):
+        names = [n for n, _ in _steps(_read(WORKFLOW))]
+        step = names.index("Apply .chompignore exclusions")
+        self.assertGreater(step, names.index("Fetch PR diff"))
+        self.assertLess(step, names.index("Enforce the PR size limit"))
+        self.assertLess(
+            step, names.index("Check for an existing consolidated review"))
+
+
 if __name__ == "__main__":
     unittest.main()
