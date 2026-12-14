@@ -359,11 +359,27 @@ jobs:
             exit 0
           fi
           MODEL="${FORGE_MODEL:-openrouter/deepseek/deepseek-v4.1-flash-1214}"
+          # CHOMP-97: max reasoning for the PR-Agent producer, via
+          # PR-Agent 0.49's own reasoning config (same env the 2.0
+          # adapter sets in agent/src/pr_agent.rs). The additional
+          # models list opts the resolved model into reasoning
+          # forwarding, which upstream otherwise gates on its litellm
+          # metadata knowing the model.
+          MODEL_ID="${MODEL#openrouter/}"
+          MODEL_LEAF="${MODEL_ID##*/}"
+          if [ "$MODEL_LEAF" != "$MODEL_ID" ]; then
+            REASONING_MODELS="[\"$MODEL_ID\", \"$MODEL_LEAF\"]"
+          else
+            REASONING_MODELS="[\"$MODEL_ID\"]"
+          fi
           if ! ( python3 -m venv /tmp/pr-agent-venv \
               && /tmp/pr-agent-venv/bin/pip install -q "pr-agent[github]==${{ inputs.pr_agent_version }}" \
               && CONFIG__MODEL="$MODEL" \
                  OPENROUTER__KEY="$OPENROUTER_API_KEY" \
                  CONFIG__CUSTOM_MODEL_MAX_TOKENS="1000000" \
+                 CONFIG__REASONING_EFFORT="max" \
+                 OPENROUTER__REASONING_EFFORT="max" \
+                 CONFIG__ADDITIONAL_REASONING_EFFORT_MODELS="$REASONING_MODELS" \
                  /tmp/pr-agent-venv/bin/python -m pr_agent.cli \
                    --diff-file=../forge/mr.diff \
                    --output=../forge/pr-agent-findings.md review ); then

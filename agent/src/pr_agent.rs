@@ -22,6 +22,15 @@
 //! `CONFIG__PUBLISH_OUTPUT=false`,
 //! `CONFIG__PUBLISH_OUTPUT_PROGRESS=false`, `CONFIG__MODEL`,
 //! `CONFIG__CUSTOM_MODEL_MAX_TOKENS=1000000` (1.x precedent),
+//! `CONFIG__REASONING_EFFORT=max` and `OPENROUTER__REASONING_EFFORT=max`
+//! (CHOMP-97: PR-Agent 0.49's own reasoning config — the `[openrouter]`
+//! key wins for `openrouter/...` models, the `[config]` key is its
+//! documented fallback), plus
+//! `CONFIG__ADDITIONAL_REASONING_EFFORT_MODELS` naming the resolved
+//! model (JSON-list encoding, same as below) because upstream only
+//! forwards `reasoning_effort` for models its litellm metadata knows
+//! or that this list names — and the bundled metadata does not map
+//! the current default model,
 //! `OPENROUTER__KEY`, `GITHUB__USER_TOKEN`,
 //! `CONFIG__REPO_CONTEXT_FILES` (always explicit — even the empty
 //! stand-down list, so upstream's `["AGENTS.md"]` default can never
@@ -407,6 +416,19 @@ fn build_invocation(
     let context_files = serde_json::to_string(&request.context_files)
         .map_err(|error| format!("cannot encode context files for pr-agent: {error}"))?;
 
+    // CHOMP-97: opt the resolved model into PR-Agent's reasoning
+    // forwarding (see the module doc). Entries are the model ID
+    // without the `openrouter/` routing prefix and its final segment;
+    // upstream matches either form against the full model ID.
+    let unprefixed = model.strip_prefix("openrouter/").unwrap_or(&model);
+    let leaf = unprefixed.rsplit('/').next().unwrap_or(unprefixed);
+    let mut reasoning_models = vec![unprefixed.to_string()];
+    if leaf != unprefixed {
+        reasoning_models.push(leaf.to_string());
+    }
+    let reasoning_models = serde_json::to_string(&reasoning_models)
+        .map_err(|error| format!("cannot encode reasoning models for pr-agent: {error}"))?;
+
     let run_dir =
         fresh_run_dir().map_err(|error| format!("cannot create pr-agent run dir: {error}"))?;
     if let Err(error) = fs::create_dir_all(&run_dir) {
@@ -451,6 +473,18 @@ fn build_invocation(
             "CONFIG__CUSTOM_MODEL_MAX_TOKENS".to_string(),
             "1000000".to_string(),
         ),
+        (
+            "CONFIG__REASONING_EFFORT".to_string(),
+            REASONING_EFFORT.to_string(),
+        ),
+        (
+            "OPENROUTER__REASONING_EFFORT".to_string(),
+            REASONING_EFFORT.to_string(),
+        ),
+        (
+            "CONFIG__ADDITIONAL_REASONING_EFFORT_MODELS".to_string(),
+            reasoning_models,
+        ),
         ("OPENROUTER__KEY".to_string(), openrouter_key),
         ("GITHUB__USER_TOKEN".to_string(), github_token),
         ("CONFIG__REPO_CONTEXT_FILES".to_string(), context_files),
@@ -492,6 +526,11 @@ fn build_invocation(
         review_json,
     })
 }
+
+/// Reasoning effort for the PR-Agent producer (CHOMP-97): PR-Agent
+/// 0.49's documented maximum. Mirrors `REASONING_EFFORT` in the
+/// transport, replicated here like the `DEFAULT_MODEL` rule below.
+const REASONING_EFFORT: &str = "max";
 
 /// Resolve the `CONFIG__MODEL` value: the transport's rule (trim,
 /// strip the `openrouter/` prefix, `DEFAULT_MODEL` fallback —
@@ -823,6 +862,9 @@ record="$FAKE_RECORD"
   echo "CONFIG__PUBLISH_OUTPUT_PROGRESS=$CONFIG__PUBLISH_OUTPUT_PROGRESS"
   echo "CONFIG__MODEL=$CONFIG__MODEL"
   echo "CONFIG__CUSTOM_MODEL_MAX_TOKENS=$CONFIG__CUSTOM_MODEL_MAX_TOKENS"
+  echo "CONFIG__REASONING_EFFORT=$CONFIG__REASONING_EFFORT"
+  echo "OPENROUTER__REASONING_EFFORT=$OPENROUTER__REASONING_EFFORT"
+  echo "CONFIG__ADDITIONAL_REASONING_EFFORT_MODELS=$CONFIG__ADDITIONAL_REASONING_EFFORT_MODELS"
   echo "CONFIG__REPO_CONTEXT_FILES=$CONFIG__REPO_CONTEXT_FILES"
   echo "CONFIG__REPO_CONTEXT_MAX_LINES=$CONFIG__REPO_CONTEXT_MAX_LINES"
   echo "ARTIFACT_PATH=$ARTIFACT_PATH"
@@ -894,6 +936,12 @@ esac
             "openrouter/meta/muse-spark-1.3-contributor"
         );
         assert_eq!(pairs["CONFIG__CUSTOM_MODEL_MAX_TOKENS"], "1000000");
+        assert_eq!(pairs["CONFIG__REASONING_EFFORT"], "max");
+        assert_eq!(pairs["OPENROUTER__REASONING_EFFORT"], "max");
+        assert_eq!(
+            pairs["CONFIG__ADDITIONAL_REASONING_EFFORT_MODELS"],
+            r#"["meta/muse-spark-1.3-contributor","muse-spark-1.3-contributor"]"#
+        );
         assert_eq!(pairs["CONFIG__REPO_CONTEXT_FILES"], r#"["AGENTS.md"]"#);
         assert_eq!(pairs["CONFIG__REPO_CONTEXT_MAX_LINES"], "2000");
         // Secrets travel by name only: values come from the env, never
@@ -1091,6 +1139,12 @@ esac
             "openrouter/meta/muse-spark-1.3-contributor"
         );
         assert_eq!(pairs["CONFIG__CUSTOM_MODEL_MAX_TOKENS"], "1000000");
+        assert_eq!(pairs["CONFIG__REASONING_EFFORT"], "max");
+        assert_eq!(pairs["OPENROUTER__REASONING_EFFORT"], "max");
+        assert_eq!(
+            pairs["CONFIG__ADDITIONAL_REASONING_EFFORT_MODELS"],
+            r#"["meta/muse-spark-1.3-contributor","muse-spark-1.3-contributor"]"#
+        );
         assert_eq!(pairs["CONFIG__REPO_CONTEXT_FILES"], r#"["AGENTS.md"]"#);
         assert_eq!(pairs["CONFIG__REPO_CONTEXT_MAX_LINES"], "2000");
         // Secrets cross by presence only — never asserted by value.

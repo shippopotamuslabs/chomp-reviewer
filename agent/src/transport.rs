@@ -43,6 +43,13 @@ pub const DEFAULT_BASE_URL: &str = "https://openrouter.ai/api/v1";
 const MAX_TOKENS: u64 = 16_000;
 const TEMPERATURE: f64 = 0.1;
 
+/// Reasoning effort sent on every request (CHOMP-97): OpenRouter's
+/// unified `reasoning.effort` parameter, at its maximum level. The
+/// default model (`deepseek/deepseek-v4.1-flash-1214`) lists `max`
+/// among its supported efforts in OpenRouter's model metadata; without
+/// the parameter the provider default (`high` for that model) applies.
+const REASONING_EFFORT: &str = "max";
+
 /// HTTP timeout, matching the 1.x client's 300 s.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
 
@@ -240,6 +247,10 @@ pub fn render_request_body(request: &ModelRequest, model: &str) -> Result<Value,
     body.insert("messages".to_string(), Value::Array(messages));
     body.insert("max_tokens".to_string(), json!(MAX_TOKENS));
     body.insert("temperature".to_string(), json!(TEMPERATURE));
+    body.insert(
+        "reasoning".to_string(),
+        json!({ "effort": REASONING_EFFORT }),
+    );
 
     if request.allow_tool_call {
         let source: &[SchemaEntry] = if !request.rendered_runtime_tools.is_empty() {
@@ -480,6 +491,7 @@ mod tests {
         assert_eq!(body["model"], "some/model");
         assert_eq!(body["max_tokens"], 16_000);
         assert_eq!(body["temperature"], 0.1);
+        assert_eq!(body["reasoning"]["effort"], "max");
         let messages = body["messages"].as_array().expect("messages array");
         assert_eq!(messages.len(), 2);
         assert_eq!(messages[0]["role"], "system");
