@@ -175,5 +175,57 @@ class CallOpenrouterTest(unittest.TestCase):
         self.assertEqual(client.MAX_TOKENS, 384000)
 
 
+class _CapturingUrlopen(_FakeUrlopen):
+    """_FakeUrlopen that records every request it is handed."""
+
+    def __init__(self, outcomes):
+        super().__init__(outcomes)
+        self.captured = []
+
+    def __call__(self, req, timeout=None):
+        self.captured.append(req)
+        return super().__call__(req, timeout=timeout)
+
+
+class ProviderQuantizationsTest(unittest.TestCase):
+    """CHOMP-103: every payload Chomp sends must pin OpenRouter
+    provider routing to fp8/bf16 quantizations.
+
+    The default model's dense trunk is native FP8; fp4/mxfp4/int4
+    endpoints down-quantize it and unknown-precision endpoints are
+    unauditable, so neither may ever serve a Chomp call. bf16 is the
+    fallback pool if no fp8 endpoint is available.
+    """
+
+    def test_call_openrouter_payload_pins_quantizations(self):
+        fake = _CapturingUrlopen([_success("ok")])
+        with mock.patch.object(client.urllib.request, "urlopen", fake):
+            result = client.call_openrouter("KEY", "model", "prompt")
+        self.assertEqual(result, "ok")
+        self.assertEqual(len(fake.captured), 1)
+        payload = json.loads(fake.captured[0].data.decode())
+        self.assertEqual(payload["provider"],
+                         {"quantizations": ["fp8", "bf16"]})
+        self.assertEqual(client.PROVIDER_QUANTIZATIONS, ["fp8", "bf16"])
+
+    def test_call_openrouter_with_tools_payload_pins_quantizations(self):
+        # Both the tool-round payload and the final tool-less payload
+        # are built by the same payload() builder; the no-tool-calls
+        # first response exercises one round, and the captured request
+        # must already carry the pin.
+        fake = _CapturingUrlopen([_success("done")])
+        with mock.patch.object(client.urllib.request, "urlopen", fake):
+            result = client.call_openrouter_with_tools(
+                "KEY", "model", "prompt",
+                tools=[{"type": "function",
+                        "function": {"name": "fetch_diff"}}],
+                tool_handler=lambda name, args: "unused")
+        self.assertEqual(result, "done")
+        self.assertEqual(len(fake.captured), 1)
+        payload = json.loads(fake.captured[0].data.decode())
+        self.assertEqual(payload["provider"],
+                         {"quantizations": ["fp8", "bf16"]})
+
+
 if __name__ == "__main__":
     unittest.main()

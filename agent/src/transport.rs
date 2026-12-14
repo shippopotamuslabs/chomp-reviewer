@@ -54,6 +54,18 @@ const TEMPERATURE: f64 = 0.1;
 /// the parameter the provider default (`high` for that model) applies.
 const REASONING_EFFORT: &str = "max";
 
+/// Provider quantizations accepted on every request (CHOMP-103),
+/// sent as OpenRouter's `provider.quantizations` routing filter.
+/// The default model's dense trunk is released in native FP8, so
+/// fp8 is the native-precision tier; bf16 is an upcast of the same
+/// weights (no quality gain) kept as the fallback pool if no fp8
+/// endpoint is available. Endpoints labelled fp4/mxfp4/int4
+/// down-quantize the FP8 trunk and trade review quality for price,
+/// and unknown-precision endpoints are unauditable, so both are
+/// excluded. Mirrors `PROVIDER_QUANTIZATIONS` in
+/// `.forge/openrouter_client.py`.
+const PROVIDER_QUANTIZATIONS: [&str; 2] = ["fp8", "bf16"];
+
 /// HTTP timeout, matching the 1.x client's 300 s.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
 
@@ -254,6 +266,10 @@ pub fn render_request_body(request: &ModelRequest, model: &str) -> Result<Value,
     body.insert(
         "reasoning".to_string(),
         json!({ "effort": REASONING_EFFORT }),
+    );
+    body.insert(
+        "provider".to_string(),
+        json!({ "quantizations": PROVIDER_QUANTIZATIONS }),
     );
 
     if request.allow_tool_call {
@@ -502,6 +518,28 @@ mod tests {
         assert_eq!(messages[0]["content"], "You review code.");
         assert_eq!(messages[1]["role"], "user");
         assert_eq!(messages[1]["content"], "hi");
+    }
+
+    #[test]
+    fn provider_quantizations_pin_to_fp8_and_bf16() {
+        // CHOMP-103: every rendered body must carry the OpenRouter
+        // provider routing filter at exactly the native-precision
+        // tier (fp8) plus the bf16 fallback pool — no fp4/mxfp4/int4
+        // down-quantized endpoints, no unknown-precision endpoints.
+        let body = render_request_body(
+            &request(vec![message("u1", AgentRole::User, "hi")]),
+            "some/model",
+        )
+        .expect("render");
+        assert_eq!(
+            body["provider"]["quantizations"],
+            json!(["fp8", "bf16"])
+        );
+        assert_eq!(
+            PROVIDER_QUANTIZATIONS,
+            ["fp8", "bf16"],
+            "the constant itself must stay pinned to fp8/bf16"
+        );
     }
 
     #[test]
