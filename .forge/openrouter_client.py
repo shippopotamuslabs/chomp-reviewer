@@ -32,6 +32,14 @@ RATE_LIMIT_MAX_ATTEMPTS = 5
 RATE_LIMIT_BASE_DELAY_SECONDS = 2.0
 RATE_LIMIT_MAX_DELAY_SECONDS = 60.0
 
+# Reasoning effort sent on every request (CHOMP-97): OpenRouter's
+# unified reasoning.effort parameter, at its maximum level. The
+# default model (deepseek-v4.1-flash-1214) lists "max" among its
+# supported efforts in OpenRouter's model metadata; without the
+# parameter the provider default ("high" for that model) applies.
+# Mirrors REASONING_EFFORT in agent/src/transport.rs.
+REASONING_EFFORT = "max"
+
 
 def _retry_after_seconds(error):
     """Retry-After header as seconds, or None when absent/unparseable."""
@@ -70,6 +78,7 @@ def call_openrouter(api_key, model, prompt, max_tokens=16000):
         "messages": [{"role": "user", "content": prompt}],
         "max_tokens": max_tokens,
         "temperature": 0.1,
+        "reasoning": {"effort": REASONING_EFFORT},
     }
     for attempt in range(RATE_LIMIT_MAX_ATTEMPTS):
         req = urllib.request.Request(

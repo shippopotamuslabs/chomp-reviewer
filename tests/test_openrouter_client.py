@@ -135,6 +135,25 @@ class CallOpenrouterTest(unittest.TestCase):
             self._run_with(fake, [])
         self.assertEqual(fake.calls, 1)
 
+    def test_request_payload_requests_max_reasoning(self):
+        # CHOMP-97: every call must carry OpenRouter's unified
+        # reasoning parameter at maximum effort; without it the
+        # provider default (high for the DeepSeek default) applies.
+        captured = []
+
+        class _CapturingUrlopen(_FakeUrlopen):
+            def __call__(self, req, timeout=None):
+                captured.append(req)
+                return super().__call__(req, timeout=timeout)
+
+        fake = _CapturingUrlopen([_success("ok")])
+        result = self._run_with(fake, [])
+        self.assertEqual(result, "ok")
+        self.assertEqual(len(captured), 1)
+        payload = json.loads(captured[0].data.decode())
+        self.assertEqual(payload["reasoning"], {"effort": "max"})
+        self.assertEqual(client.REASONING_EFFORT, "max")
+
 
 if __name__ == "__main__":
     unittest.main()
