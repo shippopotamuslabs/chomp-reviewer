@@ -369,7 +369,7 @@ jobs:
             fallback "PR-Agent skipped: no .pr_agent.toml in the caller repo."
             exit 0
           fi
-          MODEL="${FORGE_MODEL:-openrouter/deepseek/deepseek-v4.1-flash-1214}"
+          MODEL="${FORGE_MODEL:-openrouter/meta/muse-ember-1.1:free}"
           # CHOMP-97: max reasoning for the PR-Agent producer, via
           # PR-Agent 0.49's own reasoning config (same env the 2.0
           # adapter sets in agent/src/pr_agent.rs). The additional

@@ -16,7 +16,7 @@ import urllib.error
 
 def get_model():
     """Get the model ID, stripping the openrouter/ provider prefix if present."""
-    model = os.environ.get("FORGE_MODEL") or "openrouter/deepseek/deepseek-v4.1-flash-1214"
+    model = os.environ.get("FORGE_MODEL") or "openrouter/meta/muse-ember-1.1:free"
     if model.startswith("openrouter/"):
         model = model[len("openrouter/"):]
     return model
@@ -34,30 +34,26 @@ RATE_LIMIT_MAX_DELAY_SECONDS = 60.0
 
 # Reasoning effort sent on every request (CHOMP-97): OpenRouter's
 # unified reasoning.effort parameter, at its maximum level. The
-# default model (deepseek-v4.1-flash-1214) lists "max" among its
-# supported efforts in OpenRouter's model metadata; without the
-# parameter the provider default ("high" for that model) applies.
-# Mirrors REASONING_EFFORT in agent/src/transport.rs.
+# default model (meta/muse-ember-1.1:free) lists reasoning and
+# reasoning_effort among its supported parameters in OpenRouter's
+# model metadata. Mirrors REASONING_EFFORT in agent/src/transport.rs.
 REASONING_EFFORT = "max"
 
-# Default output cap for every request (CHOMP-98): the default
-# model's real output maximum (DeepSeek V4.1 Flash 1214: 384,000
-# tokens), probe-verified as accepted by OpenRouter. At the old
-# 16,000 a max-reasoning call could spend the whole budget on
-# reasoning and return empty content. Mirrors MAX_TOKENS in
-# agent/src/transport.rs.
-MAX_TOKENS = 384000
+# Default output cap for every request (CHOMP-104, superseding the
+# CHOMP-98 DeepSeek figure): the default model's real output
+# maximum (Muse Ember 1.1: 524,288 tokens on its Google endpoint;
+# the Meta endpoint lists a higher cap, so 524,288 is the value
+# both endpoints accept). At the old 16,000 a max-reasoning call
+# could spend the whole budget on reasoning and return empty
+# content. Mirrors MAX_TOKENS in agent/src/transport.rs.
+MAX_TOKENS = 524288
 
-# Provider quantizations accepted on every request (CHOMP-103),
-# sent as OpenRouter's provider.quantizations routing filter. The
-# default model's dense trunk is released in native FP8, so fp8 is
-# the native-precision tier; bf16 is an upcast of the same weights
-# (no quality gain) kept as the fallback pool if no fp8 endpoint is
-# available. Endpoints labelled fp4/mxfp4/int4 down-quantize the
-# FP8 trunk and trade review quality for price, and
-# unknown-precision endpoints are unauditable, so both are excluded.
-# Mirrors PROVIDER_QUANTIZATIONS in agent/src/transport.rs.
-PROVIDER_QUANTIZATIONS = ["fp8", "bf16"]
+# No provider routing filter is sent (CHOMP-104): the CHOMP-103
+# quantizations pin was a DeepSeek-routing fix, and the default
+# model's endpoints report quantization "unknown", so a
+# quantizations filter would leave zero eligible endpoints and
+# fail every request. Ember is served first-party (Google, Meta)
+# at native precision, so no filter is needed.
 
 
 def _retry_after_seconds(error):
@@ -137,7 +133,6 @@ def call_openrouter(api_key, model, prompt, max_tokens=MAX_TOKENS):
         "max_tokens": max_tokens,
         "temperature": 0.1,
         "reasoning": {"effort": REASONING_EFFORT},
-        "provider": {"quantizations": PROVIDER_QUANTIZATIONS},
     }
     result = _post_chat_completion(api_key, data)
     return result["choices"][0]["message"]["content"]
@@ -190,7 +185,6 @@ def call_openrouter_with_tools(api_key, model, prompt, tools, tool_handler,
             "max_tokens": max_tokens,
             "temperature": 0.1,
             "reasoning": {"effort": REASONING_EFFORT},
-            "provider": {"quantizations": PROVIDER_QUANTIZATIONS},
         }
         if with_tools:
             data["tools"] = tools
