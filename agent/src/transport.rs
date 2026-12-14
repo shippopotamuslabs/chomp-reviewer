@@ -531,10 +531,7 @@ mod tests {
             "some/model",
         )
         .expect("render");
-        assert_eq!(
-            body["provider"]["quantizations"],
-            json!(["fp8", "bf16"])
-        );
+        assert_eq!(body["provider"]["quantizations"], json!(["fp8", "bf16"]));
         assert_eq!(
             PROVIDER_QUANTIZATIONS,
             ["fp8", "bf16"],
