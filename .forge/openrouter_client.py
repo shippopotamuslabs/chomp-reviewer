@@ -16,7 +16,7 @@ import urllib.error
 
 def get_model():
     """Get the model ID, stripping the openrouter/ provider prefix if present."""
-    model = os.environ.get("FORGE_MODEL") or "openrouter/meta/muse-ember-1.1:free"
+    model = os.environ.get("FORGE_MODEL") or "openrouter/deepseek/deepseek-v4.1-flash-1214"
     if model.startswith("openrouter/"):
         model = model[len("openrouter/"):]
     return model

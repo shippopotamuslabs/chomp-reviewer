@@ -32,7 +32,7 @@ use crate::model_transport::{ModelTransport, TransportError};
 
 /// Model used when `FORGE_MODEL` is unset (the 1.x convention from
 /// `.forge/openrouter_client.py`, with the `openrouter/` prefix stripped).
-pub const DEFAULT_MODEL: &str = "meta/muse-ember-1.1:free";
+pub const DEFAULT_MODEL: &str = "deepseek/deepseek-v4.1-flash-1214";
 
 /// OpenRouter API root; `OPENROUTER_BASE_URL` overrides it (the test seam
 /// for the stub-server loop tests).

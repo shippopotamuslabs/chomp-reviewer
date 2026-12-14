@@ -1,5 +1,11 @@
 # Changelog
 
+## v2.7.0 (2026-12-14)
+
+Change: the default review model is now DeepSeek V4.1 Flash 1214 (`deepseek/deepseek-v4.1-flash-1214` on OpenRouter), replacing Muse Ember 1.1 (`meta/muse-ember-1.1:free`) (CHOMP-96). The 1214 checkpoint, released 2026-12-14, is a large agent-work step over its 1017 predecessor: Terminal Bench 4.1: 61.1 (from 39.2) and OSWorld V2.1: 83.3, with parallel tool calls. The Ember free week ends 2026-12-15 and OpenRouter still serves no paid Ember 1.1 endpoint, so the follow-up release the v2.3.0 entry expected (naming the paid Ember slug when it lands) is superseded by this switch. List pricing is $0.15 input / $0.003 cached input / $0.60 output per 1M tokens with a 1M context window; at Chomp's input-heavy, cache-friendly profile the cost lands comparable to paid Ember. A minimal completion call to the new slug was smoke-tested on OpenRouter before the swap. `FORGE_MODEL` and the workflow `model` input override the default exactly as before.
+
+Consumer action: bump both pins to v2.7.0 together.
+
 ## v2.6.1 (2026-12-13)
 
 Fix: a transient OpenRouter failure no longer aborts a verify pass mid-run (CHOMP-95). The shared client caught every API failure and exited the process, which bypassed verify's per-discussion error handling: on enclave#332, two successive pushes each verdicted only a prefix of the 11 open threads (3, then 4) and every later thread got no verdict at all, while the run's errors were hidden by the workflow step's continue-on-error. The client now raises RuntimeError on failure — verify skips the one failed thread and continues with the rest — and retries HTTP 429 responses with exponential backoff (2s doubling, 60s cap, honoring Retry-After, 5 attempts) before raising. The producer callers (Thermos, master) still fail the step on a raise exactly as they did on exit, so their fail-soft workflow behavior is unchanged.
