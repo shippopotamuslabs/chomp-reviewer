@@ -39,8 +39,12 @@ pub const DEFAULT_MODEL: &str = "deepseek/deepseek-v4.1-flash-1214";
 pub const DEFAULT_BASE_URL: &str = "https://openrouter.ai/api/v1";
 
 /// Sampling constants from the 1.x client: `ModelRequest` carries no
-/// sampling parameters, so the transport owns them.
-const MAX_TOKENS: u64 = 16_000;
+/// sampling parameters, so the transport owns them. `MAX_TOKENS` is
+/// the default model's real output maximum (DeepSeek V4.1 Flash
+/// 1214: 384,000 tokens, CHOMP-98), probe-verified as accepted by
+/// OpenRouter; at 16,000 a max-reasoning call could spend the whole
+/// budget on reasoning and return empty content.
+const MAX_TOKENS: u64 = 384_000;
 const TEMPERATURE: f64 = 0.1;
 
 /// Reasoning effort sent on every request (CHOMP-97): OpenRouter's
@@ -489,7 +493,7 @@ mod tests {
         )
         .expect("render");
         assert_eq!(body["model"], "some/model");
-        assert_eq!(body["max_tokens"], 16_000);
+        assert_eq!(body["max_tokens"], 384_000);
         assert_eq!(body["temperature"], 0.1);
         assert_eq!(body["reasoning"]["effort"], "max");
         let messages = body["messages"].as_array().expect("messages array");

@@ -40,6 +40,14 @@ RATE_LIMIT_MAX_DELAY_SECONDS = 60.0
 # Mirrors REASONING_EFFORT in agent/src/transport.rs.
 REASONING_EFFORT = "max"
 
+# Default output cap for every request (CHOMP-98): the default
+# model's real output maximum (DeepSeek V4.1 Flash 1214: 384,000
+# tokens), probe-verified as accepted by OpenRouter. At the old
+# 16,000 a max-reasoning call could spend the whole budget on
+# reasoning and return empty content. Mirrors MAX_TOKENS in
+# agent/src/transport.rs.
+MAX_TOKENS = 384000
+
 
 def _retry_after_seconds(error):
     """Retry-After header as seconds, or None when absent/unparseable."""
@@ -65,7 +73,7 @@ def _rate_limit_delay(attempt, error):
     return delay
 
 
-def call_openrouter(api_key, model, prompt, max_tokens=16000):
+def call_openrouter(api_key, model, prompt, max_tokens=MAX_TOKENS):
     """Call OpenRouter chat completions API. Returns the response content.
 
     Raises RuntimeError on failure. HTTP 429 responses are retried with

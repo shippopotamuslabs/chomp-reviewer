@@ -154,6 +154,26 @@ class CallOpenrouterTest(unittest.TestCase):
         self.assertEqual(payload["reasoning"], {"effort": "max"})
         self.assertEqual(client.REASONING_EFFORT, "max")
 
+    def test_request_payload_uses_model_output_maximum(self):
+        # CHOMP-98: the default output cap is the default model's
+        # real output maximum (DeepSeek V4.1 Flash 1214: 384,000),
+        # not the old 16,000, which a max-reasoning call could spend
+        # entirely on reasoning and return empty content.
+        captured = []
+
+        class _CapturingUrlopen(_FakeUrlopen):
+            def __call__(self, req, timeout=None):
+                captured.append(req)
+                return super().__call__(req, timeout=timeout)
+
+        fake = _CapturingUrlopen([_success("ok")])
+        result = self._run_with(fake, [])
+        self.assertEqual(result, "ok")
+        self.assertEqual(len(captured), 1)
+        payload = json.loads(captured[0].data.decode())
+        self.assertEqual(payload["max_tokens"], 384000)
+        self.assertEqual(client.MAX_TOKENS, 384000)
+
 
 if __name__ == "__main__":
     unittest.main()
