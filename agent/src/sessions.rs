@@ -52,9 +52,11 @@ const STRUCTURE_PROMPT: &str = include_str!("../prompts/structure.md");
 const CONTRACT_PROMPT: &str = include_str!("../prompts/contract.md");
 
 /// Provider label and context window the sessions are constructed
-/// with, per the ticket's construction sketch.
+/// with. The window matches the default model's actual context
+/// window (DeepSeek V4.1 Flash 1214: 1,000,000 tokens, CHOMP-98);
+/// it was 200,000, a leftover from the previous model era.
 const PROVIDER: &str = "openrouter";
-const CONTEXT_WINDOW_TOKENS: u32 = 200_000;
+const CONTEXT_WINDOW_TOKENS: u32 = 1_000_000;
 
 /// How a lens session ended, in the caller's vocabulary.
 ///

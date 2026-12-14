@@ -194,9 +194,11 @@ fn union(parent: &mut [usize], left: usize, right: usize) {
 /// Static by design: per-run inputs ride the opening message.
 const SYNTHESIS_PROMPT: &str = include_str!("../prompts/synthesis.md");
 
-/// Provider label and context window, matching the lens sessions.
+/// Provider label and context window, matching the lens sessions:
+/// the default model's actual context window (DeepSeek V4.1 Flash
+/// 1214: 1,000,000 tokens, CHOMP-98).
 const PROVIDER: &str = "openrouter";
-const CONTEXT_WINDOW_TOKENS: u32 = 200_000;
+const CONTEXT_WINDOW_TOKENS: u32 = 1_000_000;
 
 /// The synthesizer's engine turn budget: twice the lens default of
 /// 20. A judgment call, not a measurement — the synthesizer
