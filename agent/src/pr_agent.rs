@@ -17,13 +17,16 @@
 //! | `GITHUB__USER_TOKEN`     | GitHub provider credential, forwarded verbatim; absent/empty → `ProducerFailure` before spawn |
 //! | `OPENROUTER_API_KEY`     | mapped to `OPENROUTER__KEY` for the subprocess; absent → `ProducerFailure` before spawn |
 //! | `FORGE_MODEL`            | resolved like the transport resolves it, then given the `openrouter/` prefix PR-Agent's litellm routing requires when no provider prefix is present |
+//! | `CHOMP_REASONING_EFFORT` | reasoning-effort override (CHOMP-105; the workflow resolves the caller's input / the Actions variable of the same name); blank/absent → `max` |
 //!
 //! Subprocess env set on top of the inherited environment:
 //! `CONFIG__PUBLISH_OUTPUT=false`,
 //! `CONFIG__PUBLISH_OUTPUT_PROGRESS=false`, `CONFIG__MODEL`,
 //! `CONFIG__CUSTOM_MODEL_MAX_TOKENS=1000000` (1.x precedent),
-//! `CONFIG__REASONING_EFFORT=max` and `OPENROUTER__REASONING_EFFORT=max`
-//! (CHOMP-97: PR-Agent 0.49's own reasoning config — the `[openrouter]`
+//! `CONFIG__REASONING_EFFORT` and `OPENROUTER__REASONING_EFFORT`
+//! set to the resolved reasoning effort (CHOMP-97: PR-Agent 0.49's
+//! own reasoning config; CHOMP-105: the value is the
+//! `CHOMP_REASONING_EFFORT` override when set, else `max` — the `[openrouter]`
 //! key wins for `openrouter/...` models, the `[config]` key is its
 //! documented fallback), plus
 //! `CONFIG__ADDITIONAL_REASONING_EFFORT_MODELS` naming the resolved
@@ -32,9 +35,10 @@
 //! or that this list names — and the bundled metadata does not map
 //! the current default model. No provider routing filter is set
 //! for this producer: PR-Agent 0.49.0 has no quantizations
-//! passthrough, and none is needed since CHOMP-104 removed the
-//! CHOMP-103 pin from the Chomp-owned transports along with the
-//! DeepSeek model it was written for.
+//! passthrough, so the Chomp-owned transports' model-conditional
+//! fp8/bf16 pin (CHOMP-103, CHOMP-105) cannot extend to this
+//! producer — if the model is flipped back to a DeepSeek slug,
+//! this producer's calls stay unpinned until upstream supports it.
 //! `OPENROUTER__KEY`, `GITHUB__USER_TOKEN`,
 //! `CONFIG__REPO_CONTEXT_FILES` (always explicit — even the empty
 //! stand-down list, so upstream's `["AGENTS.md"]` default can never
@@ -409,6 +413,7 @@ fn build_invocation(
         .filter(|value| !value.trim().is_empty())
         .unwrap_or_else(|| "python3".to_string());
     let model = resolve_pr_agent_model(lookup("FORGE_MODEL"));
+    let reasoning_effort = resolve_pr_agent_reasoning_effort(lookup("CHOMP_REASONING_EFFORT"));
 
     // JSON-list encoding, exactly as the Chunk 0 probe verified
     // dynaconf parses it (`'["a", "b"]'` → both entries, `'[]'` →
@@ -479,12 +484,9 @@ fn build_invocation(
         ),
         (
             "CONFIG__REASONING_EFFORT".to_string(),
-            REASONING_EFFORT.to_string(),
+            reasoning_effort.clone(),
         ),
-        (
-            "OPENROUTER__REASONING_EFFORT".to_string(),
-            REASONING_EFFORT.to_string(),
-        ),
+        ("OPENROUTER__REASONING_EFFORT".to_string(), reasoning_effort),
         (
             "CONFIG__ADDITIONAL_REASONING_EFFORT_MODELS".to_string(),
             reasoning_models,
@@ -535,6 +537,18 @@ fn build_invocation(
 /// 0.49's documented maximum. Mirrors `REASONING_EFFORT` in the
 /// transport, replicated here like the `DEFAULT_MODEL` rule below.
 const REASONING_EFFORT: &str = "max";
+
+/// Resolve the PR-Agent reasoning effort from a raw
+/// `CHOMP_REASONING_EFFORT` value (CHOMP-105): trim, and fall back
+/// to [`REASONING_EFFORT`] when nothing usable remains — the same
+/// rule the transport applies, replicated like the model rule
+/// below.
+fn resolve_pr_agent_reasoning_effort(raw: Option<String>) -> String {
+    match raw {
+        Some(raw) if !raw.trim().is_empty() => raw.trim().to_string(),
+        _ => REASONING_EFFORT.to_string(),
+    }
+}
 
 /// Resolve the `CONFIG__MODEL` value: the transport's rule (trim,
 /// strip the `openrouter/` prefix, `DEFAULT_MODEL` fallback —
@@ -960,6 +974,31 @@ esac
         );
         assert!(invocation.review_json.starts_with(&invocation.run_dir));
         fs::remove_dir_all(&dir).ok();
+        fs::remove_dir_all(&invocation.run_dir).ok();
+    }
+
+    #[test]
+    fn invocation_reasoning_effort_honors_env_override() {
+        // CHOMP-105: CHOMP_REASONING_EFFORT (resolved by the workflow
+        // from the caller's input / Actions variable) replaces the
+        // hardcoded max in both PR-Agent reasoning keys; a blank
+        // value falls back to max.
+        let mut env = full_env("python3");
+        env.insert("CHOMP_REASONING_EFFORT".to_string(), "high".to_string());
+        let invocation =
+            build_invocation(&test_request(), &[], &env_lookup(&env)).expect("build invocation");
+        let pairs: HashMap<_, _> = invocation.env.into_iter().collect();
+        assert_eq!(pairs["CONFIG__REASONING_EFFORT"], "high");
+        assert_eq!(pairs["OPENROUTER__REASONING_EFFORT"], "high");
+        fs::remove_dir_all(&invocation.run_dir).ok();
+
+        let mut env = full_env("python3");
+        env.insert("CHOMP_REASONING_EFFORT".to_string(), "  ".to_string());
+        let invocation =
+            build_invocation(&test_request(), &[], &env_lookup(&env)).expect("build invocation");
+        let pairs: HashMap<_, _> = invocation.env.into_iter().collect();
+        assert_eq!(pairs["CONFIG__REASONING_EFFORT"], "max");
+        assert_eq!(pairs["OPENROUTER__REASONING_EFFORT"], "max");
         fs::remove_dir_all(&invocation.run_dir).ok();
     }
 

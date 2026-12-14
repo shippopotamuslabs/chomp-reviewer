@@ -88,7 +88,11 @@ on:
         type: string
         default: "5455197"
       model:
-        description: "OpenRouter model ID (empty = Chomp default)"
+        description: "OpenRouter model ID (empty = CHOMP_MODEL variable, else Chomp default)"
+        type: string
+        default: ""
+      reasoning_effort:
+        description: "Reasoning effort override (empty = CHOMP_REASONING_EFFORT variable, else Chomp default)"
         type: string
         default: ""
       pr_agent_version:
@@ -158,6 +162,18 @@ jobs:
           FORGE_APP_ID: ${{ inputs.forge_app_id }}
           CHOMP_AGENT: ${{ inputs.chomp_agent }}
           FORGE_AGENT: ${{ inputs.forge_agent }}
+          # Runtime model config (CHOMP-105): the caller's input
+          # wins, then the CHOMP_MODEL / CHOMP_REASONING_EFFORT
+          # Actions variables. In a reusable workflow the vars
+          # context resolves against the CALLER repo, and an
+          # org-level variable reaches every consumer, so a model
+          # swap becomes a settings change - no release, no pin
+          # bump. Empty at both levels leaves the value empty here
+          # and each transport applies its own code default.
+          MODEL_INPUT: ${{ inputs.model }}
+          MODEL_VAR: ${{ vars.CHOMP_MODEL }}
+          REASONING_INPUT: ${{ inputs.reasoning_effort }}
+          REASONING_VAR: ${{ vars.CHOMP_REASONING_EFFORT }}
         run: |
           ref="${CHOMP_REF:-${FORGE_REF:-$OWN_WORKFLOW_SHA}}"
           echo "Chomp scripts checkout ref: $ref"
@@ -165,6 +181,8 @@ jobs:
             echo "ref=$ref"
             echo "app_id=${CHOMP_APP_ID:-$FORGE_APP_ID}"
             echo "agent=${CHOMP_AGENT:-$FORGE_AGENT}"
+            echo "model=${MODEL_INPUT:-$MODEL_VAR}"
+            echo "reasoning_effort=${REASONING_INPUT:-$REASONING_VAR}"
           } >> "$GITHUB_OUTPUT"
 
       - name: Mint Chomp app token
@@ -323,7 +341,8 @@ jobs:
         working-directory: forge
         env:
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
-          FORGE_MODEL: ${{ inputs.model }}
+          FORGE_MODEL: ${{ steps.cfg.outputs.model }}
+          CHOMP_REASONING_EFFORT: ${{ steps.cfg.outputs.reasoning_effort }}
           # GitHub provider credential for the PR-Agent producer and
           # follow-up runs inside chomp (FRG-23 adapter).
           GITHUB__USER_TOKEN: ${{ steps.app-token.outputs.token }}
@@ -348,7 +367,8 @@ jobs:
         working-directory: repo
         env:
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
-          FORGE_MODEL: ${{ inputs.model }}
+          FORGE_MODEL: ${{ steps.cfg.outputs.model }}
+          CHOMP_REASONING_EFFORT: ${{ steps.cfg.outputs.reasoning_effort }}
           # Ticket context for the PR-Agent handler. LINEAR_API_KEY is
           # optional: when the caller does not provide it the value is
           # empty and nothing changes. PR_REVIEWER__CHECK_PR_ADDITIONAL_CONTENT
@@ -372,10 +392,14 @@ jobs:
           MODEL="${FORGE_MODEL:-openrouter/meta/muse-ember-1.1:free}"
           # CHOMP-97: max reasoning for the PR-Agent producer, via
           # PR-Agent 0.49's own reasoning config (same env the 2.0
-          # adapter sets in agent/src/pr_agent.rs). The additional
+          # adapter sets in agent/src/pr_agent.rs). CHOMP-105: the
+          # effort is the resolved CHOMP_REASONING_EFFORT (caller
+          # input / Actions variable, forwarded in this step's env),
+          # falling back to max when empty. The additional
           # models list opts the resolved model into reasoning
           # forwarding, which upstream otherwise gates on its litellm
           # metadata knowing the model.
+          REASONING_EFFORT="${CHOMP_REASONING_EFFORT:-max}"
           MODEL_ID="${MODEL#openrouter/}"
           MODEL_LEAF="${MODEL_ID##*/}"
           if [ "$MODEL_LEAF" != "$MODEL_ID" ]; then
@@ -388,8 +412,8 @@ jobs:
               && CONFIG__MODEL="$MODEL" \
                  OPENROUTER__KEY="$OPENROUTER_API_KEY" \
                  CONFIG__CUSTOM_MODEL_MAX_TOKENS="1000000" \
-                 CONFIG__REASONING_EFFORT="max" \
-                 OPENROUTER__REASONING_EFFORT="max" \
+                 CONFIG__REASONING_EFFORT="$REASONING_EFFORT" \
+                 OPENROUTER__REASONING_EFFORT="$REASONING_EFFORT" \
                  CONFIG__ADDITIONAL_REASONING_EFFORT_MODELS="$REASONING_MODELS" \
                  /tmp/pr-agent-venv/bin/python -m pr_agent.cli \
                    --diff-file=../forge/mr.diff \
@@ -406,7 +430,8 @@ jobs:
         working-directory: forge
         env:
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
-          FORGE_MODEL: ${{ inputs.model }}
+          FORGE_MODEL: ${{ steps.cfg.outputs.model }}
+          CHOMP_REASONING_EFFORT: ${{ steps.cfg.outputs.reasoning_effort }}
         run: |
           if ! python3 .forge/thermos.py --lens correctness \
               --diff mr.diff --output thermos-correctness.json \
@@ -420,7 +445,8 @@ jobs:
         working-directory: forge
         env:
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
-          FORGE_MODEL: ${{ inputs.model }}
+          FORGE_MODEL: ${{ steps.cfg.outputs.model }}
+          CHOMP_REASONING_EFFORT: ${{ steps.cfg.outputs.reasoning_effort }}
         run: |
           if ! python3 .forge/thermos.py --lens structure \
               --diff mr.diff --output thermos-structure.json \
@@ -458,7 +484,8 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
-          FORGE_MODEL: ${{ inputs.model }}
+          FORGE_MODEL: ${{ steps.cfg.outputs.model }}
+          CHOMP_REASONING_EFFORT: ${{ steps.cfg.outputs.reasoning_effort }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
