@@ -85,7 +85,7 @@ on:
         type: string
         default: "5455197"
       model:
-        description: "OpenRouter model ID (empty = Chomp default)"
+        description: "OpenRouter model ID (empty = CHOMP_MODEL variable, else Chomp default)"
         type: string
         default: ""
       pr_agent_version:
@@ -226,7 +226,11 @@ jobs:
         working-directory: forge
         env:
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
-          FORGE_MODEL: ${{ inputs.model }}
+          # CHOMP-105: same runtime config resolution as
+          # chomp-review.yml - caller input, else the Actions
+          # variable, else the transports' code defaults.
+          FORGE_MODEL: ${{ inputs.model || vars.CHOMP_MODEL }}
+          CHOMP_REASONING_EFFORT: ${{ vars.CHOMP_REASONING_EFFORT }}
           GITHUB__USER_TOKEN: ${{ steps.app-token.outputs.token }}
           FORGE_PR_AGENT_PYTHON: /tmp/pr-agent-venv/bin/python
         run: |

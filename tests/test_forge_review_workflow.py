@@ -406,5 +406,63 @@ class ChompignoreWorkflowTest(unittest.TestCase):
             step, names.index("Check for an existing consolidated review"))
 
 
+class RuntimeModelConfigWorkflowTest(unittest.TestCase):
+    """CHOMP-105: the model and reasoning effort resolve at runtime -
+    caller input, else the CHOMP_MODEL / CHOMP_REASONING_EFFORT
+    Actions variables, else each transport's code default - so a
+    model swap is a GitHub settings change, not a release."""
+
+    def test_reasoning_effort_input_declared(self):
+        text = _read(WORKFLOW)
+        decl = re.search(
+            r"(?m)^      reasoning_effort:\n(?:^ {8,}.*\n)+?^        default: \"\"$",
+            text,
+        )
+        self.assertIsNotNone(
+            decl, "workflow_call.inputs must declare reasoning_effort (default empty)")
+
+    def test_resolve_step_applies_input_then_variable_precedence(self):
+        steps = _steps(_read(WORKFLOW))
+        found = [b for n, b in steps if n == "Resolve Chomp inputs"]
+        self.assertEqual(len(found), 1)
+        body = found[0]
+        self.assertIn("MODEL_INPUT: ${{ inputs.model }}", body)
+        self.assertIn("MODEL_VAR: ${{ vars.CHOMP_MODEL }}", body)
+        self.assertIn("REASONING_INPUT: ${{ inputs.reasoning_effort }}", body)
+        self.assertIn("REASONING_VAR: ${{ vars.CHOMP_REASONING_EFFORT }}", body)
+        self.assertIn('echo "model=${MODEL_INPUT:-$MODEL_VAR}"', body)
+        self.assertIn(
+            'echo "reasoning_effort=${REASONING_INPUT:-$REASONING_VAR}"', body)
+
+    def test_every_model_step_consumes_the_resolved_outputs(self):
+        text = _read(WORKFLOW)
+        self.assertNotIn("inputs.model", text.replace(
+            "MODEL_INPUT: ${{ inputs.model }}", ""))
+        holders = [n for n, b in _steps(text)
+                   if "steps.cfg.outputs.model" in b]
+        self.assertEqual(
+            holders,
+            ["Chomp review (2.0 producers + synthesis)",
+             "PR-Agent producer (silent, plain-diff)",
+             "Thermos correctness lens",
+             "Thermos structure lens",
+             "Master — post the consolidated review (verify on re-push)"])
+        for name in holders:
+            body = dict(_steps(text))[name]
+            self.assertIn(
+                "CHOMP_REASONING_EFFORT: ${{ steps.cfg.outputs.reasoning_effort }}",
+                body, name)
+
+    def test_pr_agent_step_uses_resolved_effort_not_hardcoded_max(self):
+        steps = _steps(_read(WORKFLOW))
+        producer = [b for n, b in steps if n.startswith("PR-Agent producer")]
+        self.assertEqual(len(producer), 1)
+        body = producer[0]
+        self.assertIn('REASONING_EFFORT="${CHOMP_REASONING_EFFORT:-max}"', body)
+        self.assertIn('CONFIG__REASONING_EFFORT="$REASONING_EFFORT"', body)
+        self.assertIn('OPENROUTER__REASONING_EFFORT="$REASONING_EFFORT"', body)
+        self.assertNotIn('CONFIG__REASONING_EFFORT="max"', body)
+
+
 if __name__ == "__main__":
     unittest.main()

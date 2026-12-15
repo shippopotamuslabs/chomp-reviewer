@@ -189,25 +189,58 @@ class _CapturingUrlopen(_FakeUrlopen):
 
 
 class ProviderQuantizationsTest(unittest.TestCase):
-    """CHOMP-104: no payload Chomp sends may carry an OpenRouter
-    provider routing filter.
+    """CHOMP-103, made model-conditional in CHOMP-105: the fp8/bf16
+    provider routing filter is sent ONLY for DeepSeek slugs.
 
-    The CHOMP-103 quantizations pin was a DeepSeek-routing fix.
-    The default model's endpoints report quantization "unknown",
-    so any quantizations filter would leave zero eligible
-    endpoints and fail every request; the pin was removed with
-    the model swap, and the constant must not come back.
+    The pin is a DeepSeek-routing fix (fp4 endpoints down-quantize
+    DeepSeek's native FP8 trunk). The Ember default's endpoints
+    report quantization "unknown", so a filter on an Ember payload
+    would leave zero eligible endpoints and fail every request.
     """
+
+    def test_provider_filter_resolution(self):
+        self.assertEqual(
+            client.provider_filter("deepseek/deepseek-v4.1-flash-1214"),
+            {"quantizations": ["fp8", "bf16"]})
+        self.assertEqual(
+            client.provider_filter("DeepSeek/DeepSeek-V3"),
+            {"quantizations": ["fp8", "bf16"]})
+        self.assertIsNone(client.provider_filter("meta/muse-ember-1.1:free"))
+        self.assertIsNone(client.provider_filter(""))
+        self.assertEqual(client.PROVIDER_QUANTIZATIONS, ["fp8", "bf16"])
 
     def test_call_openrouter_payload_has_no_provider_filter(self):
         fake = _CapturingUrlopen([_success("ok")])
         with mock.patch.object(client.urllib.request, "urlopen", fake):
-            result = client.call_openrouter("KEY", "model", "prompt")
+            result = client.call_openrouter(
+                "KEY", "meta/muse-ember-1.1:free", "prompt")
         self.assertEqual(result, "ok")
         self.assertEqual(len(fake.captured), 1)
         payload = json.loads(fake.captured[0].data.decode())
         self.assertNotIn("provider", payload)
-        self.assertFalse(hasattr(client, "PROVIDER_QUANTIZATIONS"))
+
+    def test_call_openrouter_deepseek_payload_carries_provider_filter(self):
+        fake = _CapturingUrlopen([_success("ok")])
+        with mock.patch.object(client.urllib.request, "urlopen", fake):
+            result = client.call_openrouter(
+                "KEY", "deepseek/deepseek-v4.1-flash-1214", "prompt")
+        self.assertEqual(result, "ok")
+        payload = json.loads(fake.captured[0].data.decode())
+        self.assertEqual(
+            payload["provider"], {"quantizations": ["fp8", "bf16"]})
+
+    def test_call_openrouter_with_tools_deepseek_payload_carries_filter(self):
+        fake = _CapturingUrlopen([_success("done")])
+        with mock.patch.object(client.urllib.request, "urlopen", fake):
+            result = client.call_openrouter_with_tools(
+                "KEY", "deepseek/deepseek-v4.1-flash-1214", "prompt",
+                tools=[{"type": "function",
+                        "function": {"name": "fetch_diff"}}],
+                tool_handler=lambda name, args: "unused")
+        self.assertEqual(result, "done")
+        payload = json.loads(fake.captured[0].data.decode())
+        self.assertEqual(
+            payload["provider"], {"quantizations": ["fp8", "bf16"]})
 
     def test_call_openrouter_with_tools_payload_has_no_provider_filter(self):
         # Both the tool-round payload and the final tool-less payload
@@ -225,6 +258,51 @@ class ProviderQuantizationsTest(unittest.TestCase):
         self.assertEqual(len(fake.captured), 1)
         payload = json.loads(fake.captured[0].data.decode())
         self.assertNotIn("provider", payload)
+
+
+class ReasoningEffortOverrideTest(unittest.TestCase):
+    """CHOMP-105: the reasoning effort is runtime-configurable via
+    the CHOMP_REASONING_EFFORT environment variable (resolved by the
+    reusable workflow from the caller's input / Actions variable);
+    unset or blank falls back to the REASONING_EFFORT default."""
+
+    def _payload(self, fake):
+        self.assertEqual(len(fake.captured), 1)
+        return json.loads(fake.captured[0].data.decode())
+
+    def test_get_reasoning_effort_defaults_and_overrides(self):
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(client.get_reasoning_effort(), "max")
+        with mock.patch.dict(
+                os.environ, {"CHOMP_REASONING_EFFORT": "high"}, clear=True):
+            self.assertEqual(client.get_reasoning_effort(), "high")
+        with mock.patch.dict(
+                os.environ, {"CHOMP_REASONING_EFFORT": "  "}, clear=True):
+            self.assertEqual(client.get_reasoning_effort(), "max")
+        self.assertEqual(client.REASONING_EFFORT_ENV, "CHOMP_REASONING_EFFORT")
+        self.assertEqual(client.REASONING_EFFORT, "max")
+
+    def test_call_openrouter_payload_uses_env_override(self):
+        fake = _CapturingUrlopen([_success("ok")])
+        with mock.patch.dict(
+                os.environ, {"CHOMP_REASONING_EFFORT": "high"}, clear=True), \
+                mock.patch.object(client.urllib.request, "urlopen", fake):
+            result = client.call_openrouter("KEY", "model", "prompt")
+        self.assertEqual(result, "ok")
+        self.assertEqual(self._payload(fake)["reasoning"], {"effort": "high"})
+
+    def test_call_openrouter_with_tools_payload_uses_env_override(self):
+        fake = _CapturingUrlopen([_success("done")])
+        with mock.patch.dict(
+                os.environ, {"CHOMP_REASONING_EFFORT": "low"}, clear=True), \
+                mock.patch.object(client.urllib.request, "urlopen", fake):
+            result = client.call_openrouter_with_tools(
+                "KEY", "model", "prompt",
+                tools=[{"type": "function",
+                        "function": {"name": "fetch_diff"}}],
+                tool_handler=lambda name, args: "unused")
+        self.assertEqual(result, "done")
+        self.assertEqual(self._payload(fake)["reasoning"], {"effort": "low"})
 
 
 if __name__ == "__main__":

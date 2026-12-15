@@ -56,13 +56,48 @@ const TEMPERATURE: f64 = 0.1;
 /// model metadata.
 const REASONING_EFFORT: &str = "max";
 
-// No provider routing filter is sent (CHOMP-104): the CHOMP-103
-// quantizations pin was a DeepSeek-routing fix, and the default
-// model's endpoints report quantization "unknown", so a
-// quantizations filter would leave zero eligible endpoints and
-// fail every request. Ember is served first-party (Google, Meta)
-// at native precision, so no filter is needed. Mirrors the note in
+/// Environment variable carrying the runtime reasoning-effort
+/// override (CHOMP-105): the reusable workflow resolves the
+/// caller's `reasoning_effort` input, else the
+/// `CHOMP_REASONING_EFFORT` GitHub Actions variable, and passes the
+/// result in this variable, so the effort is changeable in GitHub
+/// settings with no code change. Mirrors `REASONING_EFFORT_ENV` in
+/// `.forge/openrouter_client.py`.
+pub const REASONING_EFFORT_ENV: &str = "CHOMP_REASONING_EFFORT";
+
+/// Resolve the effective reasoning effort from a raw
+/// [`REASONING_EFFORT_ENV`] value: trim, and fall back to
+/// [`REASONING_EFFORT`] when nothing usable remains. Mirrors
+/// `resolve_model`'s fallback shape and `get_reasoning_effort` in
+/// the 1.x client.
+fn resolve_reasoning_effort(raw: Option<String>) -> String {
+    match raw {
+        Some(raw) if !raw.trim().is_empty() => raw.trim().to_string(),
+        _ => REASONING_EFFORT.to_string(),
+    }
+}
+
+// Provider routing filter (CHOMP-103, made model-conditional in
+// CHOMP-105): DeepSeek models are pinned to fp8/bf16 endpoints —
+// fp4 endpoints down-quantize DeepSeek's native FP8 dense trunk
+// and degrade reviews. The filter applies ONLY to DeepSeek slugs:
+// the Ember default's endpoints report quantization "unknown", so
+// an unconditional filter would leave zero eligible endpoints and
+// fail every request. Model-conditional means a runtime model
+// flip back to a DeepSeek slug restores the fp4 protection
+// automatically. Mirrors `provider_filter` in
 // `.forge/openrouter_client.py`.
+const PROVIDER_QUANTIZATIONS: [&str; 2] = ["fp8", "bf16"];
+
+/// The OpenRouter `provider` routing object for `model`, or `None`
+/// when the model routes unfiltered (anything but a DeepSeek slug).
+fn provider_filter(model: &str) -> Option<Value> {
+    if model.to_lowercase().contains("deepseek") {
+        Some(json!({ "quantizations": PROVIDER_QUANTIZATIONS }))
+    } else {
+        None
+    }
+}
 
 /// HTTP timeout, matching the 1.x client's 300 s.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
@@ -263,8 +298,11 @@ pub fn render_request_body(request: &ModelRequest, model: &str) -> Result<Value,
     body.insert("temperature".to_string(), json!(TEMPERATURE));
     body.insert(
         "reasoning".to_string(),
-        json!({ "effort": REASONING_EFFORT }),
+        json!({ "effort": resolve_reasoning_effort(env::var(REASONING_EFFORT_ENV).ok()) }),
     );
+    if let Some(provider) = provider_filter(model) {
+        body.insert("provider".to_string(), provider);
+    }
     if request.allow_tool_call {
         let source: &[SchemaEntry] = if !request.rendered_runtime_tools.is_empty() {
             &request.rendered_runtime_tools
@@ -515,20 +553,41 @@ mod tests {
 
     #[test]
     fn no_provider_routing_filter_is_sent() {
-        // CHOMP-104: the rendered body must carry NO provider
-        // routing filter. The CHOMP-103 quantizations pin was a
-        // DeepSeek-routing fix; the default model's endpoints report
-        // quantization "unknown", so any quantizations filter would
-        // leave zero eligible endpoints and fail every request.
+        // CHOMP-105: for any non-DeepSeek model the rendered body
+        // carries NO provider routing filter. The CHOMP-103
+        // quantizations pin was a DeepSeek-routing fix; the Ember
+        // default's endpoints report quantization "unknown", so a
+        // quantizations filter would leave zero eligible endpoints
+        // and fail every request.
         let body = render_request_body(
             &request(vec![message("u1", AgentRole::User, "hi")]),
-            "some/model",
+            "meta/muse-ember-1.1:free",
         )
         .expect("render");
         assert!(
             body.get("provider").is_none(),
             "no provider key may be rendered, got: {body}"
         );
+    }
+
+    #[test]
+    fn deepseek_model_renders_provider_quantizations_pin() {
+        // CHOMP-105: a DeepSeek slug (e.g. after a runtime model
+        // flip) restores the CHOMP-103 fp8/bf16 pin automatically.
+        let body = render_request_body(
+            &request(vec![message("u1", AgentRole::User, "hi")]),
+            "deepseek/deepseek-v4.1-flash-1214",
+        )
+        .expect("render");
+        assert_eq!(
+            body["provider"],
+            json!({ "quantizations": ["fp8", "bf16"] })
+        );
+        assert_eq!(
+            provider_filter("DeepSeek/DeepSeek-V3"),
+            Some(json!({ "quantizations": ["fp8", "bf16"] }))
+        );
+        assert_eq!(provider_filter("meta/muse-ember-1.1:free"), None);
     }
 
     #[test]
@@ -910,6 +969,28 @@ mod tests {
         // Blank values fall back too.
         assert_eq!(resolve_model(Some(String::new())), DEFAULT_MODEL);
         assert_eq!(resolve_model(Some("  ".to_string())), DEFAULT_MODEL);
+    }
+
+    // -- reasoning effort resolution (CHOMP-105) --------------------------
+
+    #[test]
+    fn reasoning_effort_resolution_table() {
+        // Unset → the code default.
+        assert_eq!(resolve_reasoning_effort(None), REASONING_EFFORT);
+        // A plain value passes through, trimmed.
+        assert_eq!(resolve_reasoning_effort(Some("high".to_string())), "high");
+        assert_eq!(resolve_reasoning_effort(Some("  low  ".to_string())), "low");
+        // Blank values fall back to the default.
+        assert_eq!(
+            resolve_reasoning_effort(Some(String::new())),
+            REASONING_EFFORT
+        );
+        assert_eq!(
+            resolve_reasoning_effort(Some("  ".to_string())),
+            REASONING_EFFORT
+        );
+        assert_eq!(REASONING_EFFORT_ENV, "CHOMP_REASONING_EFFORT");
+        assert_eq!(REASONING_EFFORT, "max");
     }
 
     #[test]

@@ -39,6 +39,21 @@ RATE_LIMIT_MAX_DELAY_SECONDS = 60.0
 # model metadata. Mirrors REASONING_EFFORT in agent/src/transport.rs.
 REASONING_EFFORT = "max"
 
+# Runtime override for the reasoning effort (CHOMP-105): the
+# reusable workflow resolves the caller's reasoning_effort input,
+# else the CHOMP_REASONING_EFFORT GitHub Actions variable, and
+# passes the result in this environment variable, so the effort is
+# changeable in GitHub settings with no code change. Unset or
+# blank falls back to REASONING_EFFORT. Mirrors
+# REASONING_EFFORT_ENV in agent/src/transport.rs.
+REASONING_EFFORT_ENV = "CHOMP_REASONING_EFFORT"
+
+
+def get_reasoning_effort():
+    """Effective reasoning effort: env override, else REASONING_EFFORT."""
+    effort = (os.environ.get(REASONING_EFFORT_ENV) or "").strip()
+    return effort or REASONING_EFFORT
+
 # Default output cap for every request (CHOMP-104, superseding the
 # CHOMP-98 DeepSeek figure): the default model's real output
 # maximum (Muse Ember 1.1: 524,288 tokens on its Google endpoint;
@@ -48,12 +63,27 @@ REASONING_EFFORT = "max"
 # content. Mirrors MAX_TOKENS in agent/src/transport.rs.
 MAX_TOKENS = 524288
 
-# No provider routing filter is sent (CHOMP-104): the CHOMP-103
-# quantizations pin was a DeepSeek-routing fix, and the default
-# model's endpoints report quantization "unknown", so a
-# quantizations filter would leave zero eligible endpoints and
-# fail every request. Ember is served first-party (Google, Meta)
-# at native precision, so no filter is needed.
+# Provider routing filter (CHOMP-103, made model-conditional in
+# CHOMP-105): DeepSeek models are pinned to fp8/bf16 endpoints -
+# fp4 endpoints down-quantize DeepSeek's native FP8 dense trunk
+# and degrade reviews. The filter applies ONLY to DeepSeek slugs:
+# the Ember default's endpoints report quantization "unknown", so
+# an unconditional filter would leave zero eligible endpoints and
+# fail every request. Making it model-conditional means a runtime
+# model flip (CHOMP-105 variables) back to a DeepSeek slug
+# restores the fp4 protection automatically.
+PROVIDER_QUANTIZATIONS = ["fp8", "bf16"]
+
+
+def provider_filter(model):
+    """OpenRouter `provider` routing object for `model`, or None.
+
+    Present only for DeepSeek slugs (see the note above); every
+    other model routes unfiltered.
+    """
+    if model and "deepseek" in model.lower():
+        return {"quantizations": list(PROVIDER_QUANTIZATIONS)}
+    return None
 
 
 def _retry_after_seconds(error):
@@ -132,8 +162,11 @@ def call_openrouter(api_key, model, prompt, max_tokens=MAX_TOKENS):
         "messages": [{"role": "user", "content": prompt}],
         "max_tokens": max_tokens,
         "temperature": 0.1,
-        "reasoning": {"effort": REASONING_EFFORT},
+        "reasoning": {"effort": get_reasoning_effort()},
     }
+    provider = provider_filter(model)
+    if provider is not None:
+        data["provider"] = provider
     result = _post_chat_completion(api_key, data)
     return result["choices"][0]["message"]["content"]
 
@@ -184,8 +217,11 @@ def call_openrouter_with_tools(api_key, model, prompt, tools, tool_handler,
             "messages": messages,
             "max_tokens": max_tokens,
             "temperature": 0.1,
-            "reasoning": {"effort": REASONING_EFFORT},
+            "reasoning": {"effort": get_reasoning_effort()},
         }
+        provider = provider_filter(model)
+        if provider is not None:
+            data["provider"] = provider
         if with_tools:
             data["tools"] = tools
         return data

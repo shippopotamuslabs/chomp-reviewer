@@ -114,6 +114,18 @@ Set these secrets on the consuming project:
 
 The reusable workflow also takes a `model` input for the review model. Default: `openrouter/meta/muse-ember-1.1:free`. The `openrouter/` prefix comes off before direct API calls.
 
+### Changing the model or reasoning effort without a release
+
+The model and the reasoning effort are runtime settings (CHOMP-105), resolved in this order:
+
+1. The caller's `model` / `reasoning_effort` workflow inputs, when set.
+2. The `CHOMP_MODEL` / `CHOMP_REASONING_EFFORT` GitHub Actions variables. In a reusable workflow, variables resolve against the caller repo, and an organization-level variable reaches every repo in the org — so setting `CHOMP_MODEL` once at the org level changes the review model for every consumer at once.
+3. The compiled-in defaults (`meta/muse-ember-1.1:free`, reasoning effort `max`).
+
+Changing either variable takes effect on the next review run. No chomp-reviewer release and no consumer pin bump is needed. One coupling to know: the output cap (`MAX_TOKENS`) stays in code because it is derived from the model, so a variable-driven swap to a model with a different output maximum still needs a code check that the cap fits the new model.
+
+The CHOMP-103 provider pin follows the model automatically: payloads for a DeepSeek slug carry `provider.quantizations: ["fp8", "bf16"]` (fp4 endpoints down-quantize DeepSeek's native FP8 trunk), and every other model routes unfiltered, because Ember's endpoints report quantization "unknown" and a filter there would leave zero eligible endpoints. (PR-Agent's own calls cannot take the pin — PR-Agent 0.49 has no quantizations passthrough — so that one producer stays unpinned on a DeepSeek flip.)
+
 The project also needs a `.pr_agent.toml` at its root with review guidance for PR-Agent. The review step fails when the file is missing.
 
 ## Your own Chomp app
@@ -156,7 +168,8 @@ Every adopter-visible setting on the 2.0 path, defaults verified against the shi
 | Setting | Shipped default | Set by | Meaning |
 |---------|----------------|--------|---------|
 | `forge_agent` | `off` | workflow input | `off`: 1.x behavior. `on`: 2.0 runs and posts. `shadow`: 2.0 runs, 1.x posts, 2.0 findings + decision log upload as artifacts. |
-| `model` | `openrouter/meta/muse-ember-1.1:free` | workflow input (empty = default) | Review model for every 2.0 session and for PR-Agent. The `openrouter/` prefix is stripped before direct API calls. Per-lens model overrides are not implemented. |
+| `model` | `openrouter/meta/muse-ember-1.1:free` | workflow input, else `CHOMP_MODEL` Actions variable, else default | Review model for every 2.0 session and for PR-Agent. The `openrouter/` prefix is stripped before direct API calls. Per-lens model overrides are not implemented. |
+| `reasoning_effort` | `max` | workflow input, else `CHOMP_REASONING_EFFORT` Actions variable, else default | Reasoning effort sent on every model call, on both the 2.0 and 1.x paths and for PR-Agent. |
 | `pr_agent_version` | `0.49.0` | workflow input | PR-Agent version installed unmodified from PyPI. |
 | `max_diff_lines` | `2000` | workflow input | Largest PR diff Chomp will review, in changed lines (additions + deletions). A bigger PR gets the consolidated review posted with a single size verdict and the review job fails; no producers run. |
 | `forge_ref` | (empty) | caller (pinned per repo) | Forge ref the workflow checks out and builds `chomp` from. Empty (the shipped default since v2.7.6) resolves to the commit of the workflow version the caller pinned in `uses:`. For 2.0 it must contain the Rust host. |
