@@ -30,7 +30,17 @@
 //! model (JSON-list encoding, same as below) because upstream only
 //! forwards `reasoning_effort` for models its litellm metadata knows
 //! or that this list names — and the bundled metadata does not map
-//! the current default model,
+//! the current default model. One Chomp request control does NOT
+//! reach this producer: the fp8/bf16 provider-quantization pin
+//! (CHOMP-103). PR-Agent 0.49.0's `[openrouter]` section supports
+//! only `provider_only`, `provider_order`, `allow_fallbacks`,
+//! `reasoning_effort`, `reasoning_max_tokens` and `max_tokens` —
+//! there is no quantizations key, its litellm handler only writes
+//! `extra_body.provider.only` / `.order`, and the generic
+//! `LITELLM.EXTRA_BODY` escape hatch is allowlisted to
+//! `processing_mode`, `service_tier` and `chat_template_kwargs`, so
+//! a `provider` key is rejected. The pin therefore covers the two
+//! Chomp-owned transports only, until upstream adds the key,
 //! `OPENROUTER__KEY`, `GITHUB__USER_TOKEN`,
 //! `CONFIG__REPO_CONTEXT_FILES` (always explicit — even the empty
 //! stand-down list, so upstream's `["AGENTS.md"]` default can never

@@ -48,6 +48,17 @@ REASONING_EFFORT = "max"
 # agent/src/transport.rs.
 MAX_TOKENS = 384000
 
+# Provider quantizations accepted on every request (CHOMP-103),
+# sent as OpenRouter's provider.quantizations routing filter. The
+# default model's dense trunk is released in native FP8, so fp8 is
+# the native-precision tier; bf16 is an upcast of the same weights
+# (no quality gain) kept as the fallback pool if no fp8 endpoint is
+# available. Endpoints labelled fp4/mxfp4/int4 down-quantize the
+# FP8 trunk and trade review quality for price, and
+# unknown-precision endpoints are unauditable, so both are excluded.
+# Mirrors PROVIDER_QUANTIZATIONS in agent/src/transport.rs.
+PROVIDER_QUANTIZATIONS = ["fp8", "bf16"]
+
 
 def _retry_after_seconds(error):
     """Retry-After header as seconds, or None when absent/unparseable."""
@@ -126,6 +137,7 @@ def call_openrouter(api_key, model, prompt, max_tokens=MAX_TOKENS):
         "max_tokens": max_tokens,
         "temperature": 0.1,
         "reasoning": {"effort": REASONING_EFFORT},
+        "provider": {"quantizations": PROVIDER_QUANTIZATIONS},
     }
     result = _post_chat_completion(api_key, data)
     return result["choices"][0]["message"]["content"]
@@ -178,6 +190,7 @@ def call_openrouter_with_tools(api_key, model, prompt, tools, tool_handler,
             "max_tokens": max_tokens,
             "temperature": 0.1,
             "reasoning": {"effort": REASONING_EFFORT},
+            "provider": {"quantizations": PROVIDER_QUANTIZATIONS},
         }
         if with_tools:
             data["tools"] = tools
