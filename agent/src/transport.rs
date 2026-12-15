@@ -32,7 +32,7 @@ use crate::model_transport::{ModelTransport, TransportError};
 
 /// Model used when `FORGE_MODEL` is unset (the 1.x convention from
 /// `.forge/openrouter_client.py`, with the `openrouter/` prefix stripped).
-pub const DEFAULT_MODEL: &str = "deepseek/deepseek-v4.1-flash-1214";
+pub const DEFAULT_MODEL: &str = "meta/muse-ember-1.1:free";
 
 /// OpenRouter API root; `OPENROUTER_BASE_URL` overrides it (the test seam
 /// for the stub-server loop tests).
@@ -40,31 +40,29 @@ pub const DEFAULT_BASE_URL: &str = "https://openrouter.ai/api/v1";
 
 /// Sampling constants from the 1.x client: `ModelRequest` carries no
 /// sampling parameters, so the transport owns them. `MAX_TOKENS` is
-/// the default model's real output maximum (DeepSeek V4.1 Flash
-/// 1214: 384,000 tokens, CHOMP-98), probe-verified as accepted by
-/// OpenRouter; at 16,000 a max-reasoning call could spend the whole
-/// budget on reasoning and return empty content.
-const MAX_TOKENS: u64 = 384_000;
+/// the default model's real output maximum (Muse Ember 1.1:
+/// 524,288 tokens on its Google endpoint; the Meta endpoint lists a
+/// higher cap, so 524,288 is the value both endpoints accept,
+/// CHOMP-104, superseding the CHOMP-98 DeepSeek figure); at 16,000
+/// a max-reasoning call could spend the whole budget on reasoning
+/// and return empty content.
+const MAX_TOKENS: u64 = 524_288;
 const TEMPERATURE: f64 = 0.1;
 
 /// Reasoning effort sent on every request (CHOMP-97): OpenRouter's
 /// unified `reasoning.effort` parameter, at its maximum level. The
-/// default model (`deepseek/deepseek-v4.1-flash-1214`) lists `max`
-/// among its supported efforts in OpenRouter's model metadata; without
-/// the parameter the provider default (`high` for that model) applies.
+/// default model (`meta/muse-ember-1.1:free`) lists `reasoning` and
+/// `reasoning_effort` among its supported parameters in OpenRouter's
+/// model metadata.
 const REASONING_EFFORT: &str = "max";
 
-/// Provider quantizations accepted on every request (CHOMP-103),
-/// sent as OpenRouter's `provider.quantizations` routing filter.
-/// The default model's dense trunk is released in native FP8, so
-/// fp8 is the native-precision tier; bf16 is an upcast of the same
-/// weights (no quality gain) kept as the fallback pool if no fp8
-/// endpoint is available. Endpoints labelled fp4/mxfp4/int4
-/// down-quantize the FP8 trunk and trade review quality for price,
-/// and unknown-precision endpoints are unauditable, so both are
-/// excluded. Mirrors `PROVIDER_QUANTIZATIONS` in
-/// `.forge/openrouter_client.py`.
-const PROVIDER_QUANTIZATIONS: [&str; 2] = ["fp8", "bf16"];
+// No provider routing filter is sent (CHOMP-104): the CHOMP-103
+// quantizations pin was a DeepSeek-routing fix, and the default
+// model's endpoints report quantization "unknown", so a
+// quantizations filter would leave zero eligible endpoints and
+// fail every request. Ember is served first-party (Google, Meta)
+// at native precision, so no filter is needed. Mirrors the note in
+// `.forge/openrouter_client.py`.
 
 /// HTTP timeout, matching the 1.x client's 300 s.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
@@ -267,11 +265,6 @@ pub fn render_request_body(request: &ModelRequest, model: &str) -> Result<Value,
         "reasoning".to_string(),
         json!({ "effort": REASONING_EFFORT }),
     );
-    body.insert(
-        "provider".to_string(),
-        json!({ "quantizations": PROVIDER_QUANTIZATIONS }),
-    );
-
     if request.allow_tool_call {
         let source: &[SchemaEntry] = if !request.rendered_runtime_tools.is_empty() {
             &request.rendered_runtime_tools
@@ -509,7 +502,7 @@ mod tests {
         )
         .expect("render");
         assert_eq!(body["model"], "some/model");
-        assert_eq!(body["max_tokens"], 384_000);
+        assert_eq!(body["max_tokens"], 524_288);
         assert_eq!(body["temperature"], 0.1);
         assert_eq!(body["reasoning"]["effort"], "max");
         let messages = body["messages"].as_array().expect("messages array");
@@ -521,21 +514,20 @@ mod tests {
     }
 
     #[test]
-    fn provider_quantizations_pin_to_fp8_and_bf16() {
-        // CHOMP-103: every rendered body must carry the OpenRouter
-        // provider routing filter at exactly the native-precision
-        // tier (fp8) plus the bf16 fallback pool — no fp4/mxfp4/int4
-        // down-quantized endpoints, no unknown-precision endpoints.
+    fn no_provider_routing_filter_is_sent() {
+        // CHOMP-104: the rendered body must carry NO provider
+        // routing filter. The CHOMP-103 quantizations pin was a
+        // DeepSeek-routing fix; the default model's endpoints report
+        // quantization "unknown", so any quantizations filter would
+        // leave zero eligible endpoints and fail every request.
         let body = render_request_body(
             &request(vec![message("u1", AgentRole::User, "hi")]),
             "some/model",
         )
         .expect("render");
-        assert_eq!(body["provider"]["quantizations"], json!(["fp8", "bf16"]));
-        assert_eq!(
-            PROVIDER_QUANTIZATIONS,
-            ["fp8", "bf16"],
-            "the constant itself must stay pinned to fp8/bf16"
+        assert!(
+            body.get("provider").is_none(),
+            "no provider key may be rendered, got: {body}"
         );
     }
 

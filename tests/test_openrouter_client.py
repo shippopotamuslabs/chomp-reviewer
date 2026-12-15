@@ -155,10 +155,11 @@ class CallOpenrouterTest(unittest.TestCase):
         self.assertEqual(client.REASONING_EFFORT, "max")
 
     def test_request_payload_uses_model_output_maximum(self):
-        # CHOMP-98: the default output cap is the default model's
-        # real output maximum (DeepSeek V4.1 Flash 1214: 384,000),
-        # not the old 16,000, which a max-reasoning call could spend
-        # entirely on reasoning and return empty content.
+        # CHOMP-104 (superseding the CHOMP-98 DeepSeek figure): the
+        # default output cap is the default model's real output
+        # maximum (Muse Ember 1.1: 524,288), not the old 16,000,
+        # which a max-reasoning call could spend entirely on
+        # reasoning and return empty content.
         captured = []
 
         class _CapturingUrlopen(_FakeUrlopen):
@@ -171,8 +172,8 @@ class CallOpenrouterTest(unittest.TestCase):
         self.assertEqual(result, "ok")
         self.assertEqual(len(captured), 1)
         payload = json.loads(captured[0].data.decode())
-        self.assertEqual(payload["max_tokens"], 384000)
-        self.assertEqual(client.MAX_TOKENS, 384000)
+        self.assertEqual(payload["max_tokens"], 524288)
+        self.assertEqual(client.MAX_TOKENS, 524288)
 
 
 class _CapturingUrlopen(_FakeUrlopen):
@@ -188,31 +189,31 @@ class _CapturingUrlopen(_FakeUrlopen):
 
 
 class ProviderQuantizationsTest(unittest.TestCase):
-    """CHOMP-103: every payload Chomp sends must pin OpenRouter
-    provider routing to fp8/bf16 quantizations.
+    """CHOMP-104: no payload Chomp sends may carry an OpenRouter
+    provider routing filter.
 
-    The default model's dense trunk is native FP8; fp4/mxfp4/int4
-    endpoints down-quantize it and unknown-precision endpoints are
-    unauditable, so neither may ever serve a Chomp call. bf16 is the
-    fallback pool if no fp8 endpoint is available.
+    The CHOMP-103 quantizations pin was a DeepSeek-routing fix.
+    The default model's endpoints report quantization "unknown",
+    so any quantizations filter would leave zero eligible
+    endpoints and fail every request; the pin was removed with
+    the model swap, and the constant must not come back.
     """
 
-    def test_call_openrouter_payload_pins_quantizations(self):
+    def test_call_openrouter_payload_has_no_provider_filter(self):
         fake = _CapturingUrlopen([_success("ok")])
         with mock.patch.object(client.urllib.request, "urlopen", fake):
             result = client.call_openrouter("KEY", "model", "prompt")
         self.assertEqual(result, "ok")
         self.assertEqual(len(fake.captured), 1)
         payload = json.loads(fake.captured[0].data.decode())
-        self.assertEqual(payload["provider"],
-                         {"quantizations": ["fp8", "bf16"]})
-        self.assertEqual(client.PROVIDER_QUANTIZATIONS, ["fp8", "bf16"])
+        self.assertNotIn("provider", payload)
+        self.assertFalse(hasattr(client, "PROVIDER_QUANTIZATIONS"))
 
-    def test_call_openrouter_with_tools_payload_pins_quantizations(self):
+    def test_call_openrouter_with_tools_payload_has_no_provider_filter(self):
         # Both the tool-round payload and the final tool-less payload
         # are built by the same payload() builder; the no-tool-calls
         # first response exercises one round, and the captured request
-        # must already carry the pin.
+        # must already carry no filter.
         fake = _CapturingUrlopen([_success("done")])
         with mock.patch.object(client.urllib.request, "urlopen", fake):
             result = client.call_openrouter_with_tools(
@@ -223,8 +224,7 @@ class ProviderQuantizationsTest(unittest.TestCase):
         self.assertEqual(result, "done")
         self.assertEqual(len(fake.captured), 1)
         payload = json.loads(fake.captured[0].data.decode())
-        self.assertEqual(payload["provider"],
-                         {"quantizations": ["fp8", "bf16"]})
+        self.assertNotIn("provider", payload)
 
 
 if __name__ == "__main__":

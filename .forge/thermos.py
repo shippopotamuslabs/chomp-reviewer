@@ -8,7 +8,7 @@ Usage:
 
 Environment:
     OPENROUTER_API_KEY: API key for OpenRouter
-    FORGE_MODEL: model to use (default: openrouter/deepseek/deepseek-v4.1-flash-1214)
+    FORGE_MODEL: model to use (default: openrouter/meta/muse-ember-1.1:free)
 """
 import argparse
 import json

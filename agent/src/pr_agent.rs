@@ -30,17 +30,11 @@
 //! model (JSON-list encoding, same as below) because upstream only
 //! forwards `reasoning_effort` for models its litellm metadata knows
 //! or that this list names — and the bundled metadata does not map
-//! the current default model. One Chomp request control does NOT
-//! reach this producer: the fp8/bf16 provider-quantization pin
-//! (CHOMP-103). PR-Agent 0.49.0's `[openrouter]` section supports
-//! only `provider_only`, `provider_order`, `allow_fallbacks`,
-//! `reasoning_effort`, `reasoning_max_tokens` and `max_tokens` —
-//! there is no quantizations key, its litellm handler only writes
-//! `extra_body.provider.only` / `.order`, and the generic
-//! `LITELLM.EXTRA_BODY` escape hatch is allowlisted to
-//! `processing_mode`, `service_tier` and `chat_template_kwargs`, so
-//! a `provider` key is rejected. The pin therefore covers the two
-//! Chomp-owned transports only, until upstream adds the key,
+//! the current default model. No provider routing filter is set
+//! for this producer: PR-Agent 0.49.0 has no quantizations
+//! passthrough, and none is needed since CHOMP-104 removed the
+//! CHOMP-103 pin from the Chomp-owned transports along with the
+//! DeepSeek model it was written for.
 //! `OPENROUTER__KEY`, `GITHUB__USER_TOKEN`,
 //! `CONFIG__REPO_CONTEXT_FILES` (always explicit — even the empty
 //! stand-down list, so upstream's `["AGENTS.md"]` default can never
@@ -551,7 +545,7 @@ const REASONING_EFFORT: &str = "max";
 /// model credential it receives), so every value must route through
 /// litellm's OpenRouter provider — a passed-through `anthropic/...`
 /// would make litellm try Anthropic with no key. This reproduces the
-/// 1.x precedent exactly (`openrouter/deepseek/deepseek-v4.1-flash-1214`)
+/// 1.x precedent exactly (`openrouter/meta/muse-ember-1.1:free`)
 /// and round-trips it.
 fn resolve_pr_agent_model(raw: Option<String>) -> String {
     let resolved = match raw {
