@@ -26,6 +26,7 @@ Run:  python3 -m unittest discover -s tests -v
 """
 import os
 import re
+import subprocess
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -141,7 +142,8 @@ class ForgeReviewWorkflowTest(unittest.TestCase):
         steps = dict(_steps(text))
         resolver = steps["Resolve Chomp inputs"]
         self.assertIn('agent=${CHOMP_AGENT:-$FORGE_AGENT}', resolver)
-        self.assertIn('ref=${CHOMP_REF:-$FORGE_REF}', resolver)
+        self.assertIn(
+            'ref="${CHOMP_REF:-${FORGE_REF:-$OWN_WORKFLOW_SHA}}"', resolver)
         self.assertIn('app_id=${CHOMP_APP_ID:-$FORGE_APP_ID}', resolver)
 
     def test_two_dot_zero_steps_run_only_behind_the_flag(self):
@@ -254,6 +256,79 @@ class ForgeReviewWorkflowTest(unittest.TestCase):
                 self.assertIn("steps.marker.outputs.exists", b,
                               "%s must still gate on the first marker check"
                               % n)
+
+
+class ScriptsRefFallbackTest(unittest.TestCase):
+    """CHOMP-102: the scripts checkout ref resolves chomp_ref, then
+    forge_ref, then the workflow's own invoked commit - never an
+    unpinned main. forge_ref used to default to "main", so a caller
+    that pinned `uses:` by tag but omitted chomp_ref silently ran
+    scripts from main; the two-spot pin that prevented it was itself
+    the desync hazard Chomp flagged on Stratum PR #203."""
+
+    def _input_block(self, text, name):
+        _, _, tail = text.partition("\n      %s:" % name)
+        lines = []
+        for line in tail.splitlines()[1:]:
+            if re.match(r"^      \S", line):
+                break
+            lines.append(line)
+        return "\n".join(lines)
+
+    def test_forge_ref_default_is_empty_not_main(self):
+        block = self._input_block(_read(WORKFLOW), "forge_ref")
+        self.assertIn('default: ""', block)
+        self.assertNotIn('default: "main"', block)
+
+    def test_ref_input_descriptions_document_own_ref_fallback(self):
+        text = _read(WORKFLOW)
+        for name in ("chomp_ref", "forge_ref"):
+            self.assertIn(
+                "own pinned commit", self._input_block(text, name), name)
+
+    def test_resolver_feeds_job_workflow_sha_as_last_resort(self):
+        steps = dict(_steps(_read(WORKFLOW)))
+        resolver = steps["Resolve Chomp inputs"]
+        # job.workflow_sha, not a github-context property: in a called
+        # workflow the github context belongs to the caller, while the
+        # job context names the workflow file that defines the job.
+        self.assertIn("OWN_WORKFLOW_SHA: ${{ job.workflow_sha }}", resolver)
+        self.assertIn(
+            'ref="${CHOMP_REF:-${FORGE_REF:-$OWN_WORKFLOW_SHA}}"', resolver)
+        self.assertIn("Chomp scripts checkout ref: $ref", resolver)
+
+    def test_scripts_checkout_consumes_resolved_ref(self):
+        steps = dict(_steps(_read(WORKFLOW)))
+        checkout = steps["Check out Chomp scripts"]
+        self.assertIn("ref: ${{ steps.cfg.outputs.ref }}", checkout)
+        self.assertIn(
+            "repository: shippopotamuslabs/chomp-reviewer", checkout)
+
+    def test_fallback_chain_precedence_by_evaluation(self):
+        # Evaluate the exact expansion the workflow ships, under bash:
+        # an explicit chomp_ref wins, then an explicit forge_ref, then
+        # the workflow's own commit when both inputs are empty.
+        text = _read(WORKFLOW)
+        m = re.search(
+            r"\$\{CHOMP_REF:-\$\{FORGE_REF:-\$OWN_WORKFLOW_SHA\}\}", text)
+        self.assertIsNotNone(m, "resolver fallback chain not found")
+        expr = m.group(0)
+        cases = [
+            ({"CHOMP_REF": "vX", "FORGE_REF": "vY",
+              "OWN_WORKFLOW_SHA": "ownsha"}, "vX"),
+            ({"CHOMP_REF": "", "FORGE_REF": "vY",
+              "OWN_WORKFLOW_SHA": "ownsha"}, "vY"),
+            ({"CHOMP_REF": "", "FORGE_REF": "",
+              "OWN_WORKFLOW_SHA": "ownsha"}, "ownsha"),
+        ]
+        for extra, expected in cases:
+            env = {"PATH": os.environ["PATH"]}
+            env.update(extra)
+            out = subprocess.run(
+                ["bash", "-c", 'printf %s "' + expr + '"'],
+                env=env, capture_output=True, text=True)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertEqual(out.stdout, expected, extra)
 
 
 class SizeGateWorkflowTest(unittest.TestCase):

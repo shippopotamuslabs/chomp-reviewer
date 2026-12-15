@@ -65,6 +65,14 @@ The CHANGELOG wording "bump both pins" means the `uses:` +
 `chomp_ref` pair; the verification count in the file is 3x the new
 tag and 0x the old tag.
 
+Exception since v2.7.6 (CHOMP-102): a caller may omit occurrence 3
+(`chomp_ref`) entirely — the reusable workflow's scripts checkout
+then resolves to the workflow's own pinned commit, so the `uses:`
+ref is the single source of the version. Such a caller file carries
+the tag 2x (comment + `uses:`), and the verification count adjusts
+accordingly. Do not "restore" the third occurrence in a caller that
+has dropped it.
+
 "Bump consumer pins to vX.Y.Z" means: open a separate PR in EACH
 consumer repo making exactly that change, and nothing else. It is
 never a commit in chomp-reviewer, and there is no pin to bump in
