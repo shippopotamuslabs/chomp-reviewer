@@ -68,7 +68,7 @@ on:
   workflow_call:
     inputs:
       chomp_ref:
-        description: "chomp-reviewer ref (tag/SHA/branch) to take the scripts from (empty = forge_ref)"
+        description: "chomp-reviewer ref (tag/SHA/branch) to take the scripts from (empty = forge_ref, else this workflow's own pinned commit)"
         type: string
         default: ""
       chomp_app_id:
@@ -80,9 +80,9 @@ on:
         type: string
         default: ""
       forge_ref:
-        description: "Legacy alias of chomp_ref"
+        description: "Legacy alias of chomp_ref (empty = this workflow's own pinned commit)"
         type: string
-        default: "main"
+        default: ""
       forge_app_id:
         description: "Legacy alias of chomp_app_id"
         type: string
@@ -145,13 +145,24 @@ jobs:
         env:
           CHOMP_REF: ${{ inputs.chomp_ref }}
           FORGE_REF: ${{ inputs.forge_ref }}
+          # The commit this workflow itself was invoked at. For a job
+          # defined in a reusable workflow, job.workflow_sha is the
+          # called workflow's commit (GitHub contexts reference), so a
+          # caller that pins `uses:` by tag and omits both ref inputs
+          # gets its scripts from exactly the version it pinned -
+          # never from an unpinned main (CHOMP-102). The github
+          # context cannot serve here: in a called workflow it
+          # belongs to the caller.
+          OWN_WORKFLOW_SHA: ${{ job.workflow_sha }}
           CHOMP_APP_ID: ${{ inputs.chomp_app_id }}
           FORGE_APP_ID: ${{ inputs.forge_app_id }}
           CHOMP_AGENT: ${{ inputs.chomp_agent }}
           FORGE_AGENT: ${{ inputs.forge_agent }}
         run: |
+          ref="${CHOMP_REF:-${FORGE_REF:-$OWN_WORKFLOW_SHA}}"
+          echo "Chomp scripts checkout ref: $ref"
           {
-            echo "ref=${CHOMP_REF:-$FORGE_REF}"
+            echo "ref=$ref"
             echo "app_id=${CHOMP_APP_ID:-$FORGE_APP_ID}"
             echo "agent=${CHOMP_AGENT:-$FORGE_AGENT}"
           } >> "$GITHUB_OUTPUT"

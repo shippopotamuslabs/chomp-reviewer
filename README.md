@@ -159,7 +159,7 @@ Every adopter-visible setting on the 2.0 path, defaults verified against the shi
 | `model` | `openrouter/deepseek/deepseek-v4.1-flash-1214` | workflow input (empty = default) | Review model for every 2.0 session and for PR-Agent. The `openrouter/` prefix is stripped before direct API calls. Per-lens model overrides are not implemented. |
 | `pr_agent_version` | `0.49.0` | workflow input | PR-Agent version installed unmodified from PyPI. |
 | `max_diff_lines` | `2000` | workflow input | Largest PR diff Chomp will review, in changed lines (additions + deletions). A bigger PR gets the consolidated review posted with a single size verdict and the review job fails; no producers run. |
-| `forge_ref` | `main` | caller (pinned per repo) | Forge ref the workflow checks out and builds `chomp` from. For 2.0 it must contain the Rust host. |
+| `forge_ref` | (empty) | caller (pinned per repo) | Forge ref the workflow checks out and builds `chomp` from. Empty (the shipped default since v2.7.6) resolves to the commit of the workflow version the caller pinned in `uses:`. For 2.0 it must contain the Rust host. |
 | `entry_file` | `AGENTS.md` | compiled default | The agent file every session reads first. |
 | `entry_max_lines` | `2000` | compiled default | Lines of the entry file kept before the session sees the routing table instead. |
 | `pr_agent_context_files` | `[entry_file]` | compiled default | Extra context files front-loaded into the PR-Agent producer. |
@@ -264,7 +264,7 @@ Chomp came out of the Stratum project's CI in September 2026 (as Forge; renamed 
 
 Releases are Git tags: `v1.0.0` through `v1.1.8` at the time of writing, plus an unreleased `v2.0.0` changelog entry for the flag-gated 2.0 path. There is no version file. `CHANGELOG.md` carries one entry per tag, and the entries describe the failure each fix addresses.
 
-To upgrade a consuming project, check the changelog, then change the pinned ref in the caller workflow and the `chomp_ref` input to the same new value. Projects pin their own ref; nothing upgrades underneath a consumer.
+To upgrade a consuming project, check the changelog, then change the pinned ref in the caller workflow and the `chomp_ref` input to the same new value. Projects pin their own ref; nothing upgrades underneath a consumer. Since v2.7.6 the `chomp_ref` input may be omitted instead: the scripts checkout then follows the pinned `uses:` ref, which is the single source of the version (CHOMP-102).
 
 ## Contributing
 
