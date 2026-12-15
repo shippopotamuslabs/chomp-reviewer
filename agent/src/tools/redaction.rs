@@ -262,6 +262,25 @@ fn redactor() -> &'static Redactor {
     INSTANCE.get_or_init(Redactor::new)
 }
 
+/// Redact a whole text, line by line, carrying private-key block
+/// state across lines. For non-tool callers that record text derived
+/// from model output (CHOMP-99's parse-failure excerpts): the output
+/// quotes PR content, so it gets the same fail-closed redaction as
+/// tool results before it lands in a durable record.
+pub fn redact_text(text: &str) -> String {
+    let mut tracker = BlockTracker::new();
+    text.lines()
+        .map(|line| {
+            if tracker.classify(line) {
+                "<redacted>".to_string()
+            } else {
+                redact_line(line)
+            }
+        })
+        .collect::<Vec<String>>()
+        .join("\n")
+}
+
 /// Redact one repository-derived line: a `-----BEGIN` / `-----END`
 /// marker line redacts as a whole on its own (single-line callers have
 /// no block state to carry), anything else runs the inline patterns.
@@ -315,7 +334,7 @@ impl BlockTracker {
 mod tests {
     use super::super::test_support::*;
     use super::super::ToolExecutor;
-    use super::{redact_line, BlockTracker};
+    use super::{redact_line, redact_text, BlockTracker};
 
     /// Fold a whole text through the block tracker, the way the
     /// streaming callers render a full window.
@@ -334,6 +353,18 @@ mod tests {
     }
 
     // -- redaction ------------------------------------------------------------
+
+    #[test]
+    fn redact_text_covers_whole_output() {
+        // CHOMP-99: the whole-text entry point redacts a private-key
+        // block wholesale and leaves benign lines untouched.
+        let text = "model said:\n-----BEGIN PRIVATE KEY-----\nbody-bytes\n-----END PRIVATE KEY-----\nordinary prose";
+        let redacted = redact_text(text);
+        assert!(!redacted.contains("body-bytes"), "{redacted}");
+        assert!(redacted.contains("model said:"), "{redacted}");
+        assert!(redacted.contains("ordinary prose"), "{redacted}");
+        assert_eq!(redacted.lines().count(), 5, "{redacted}");
+    }
 
     #[test]
     fn redactor_covers_secret_shapes() {

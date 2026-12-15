@@ -557,7 +557,10 @@ pub fn run_synthesis_session(
     };
 
     match drive_session(&engine, &handle, transport, executor, deadline) {
-        DriveOutcome::Finished { budget_signaled } => {
+        DriveOutcome::Finished {
+            budget_signaled,
+            final_finish_reason,
+        } => {
             let snapshot = engine.export_snapshot(&handle);
             let Some(final_text) = snapshot
                 .session
@@ -579,12 +582,23 @@ pub fn run_synthesis_session(
                     conformance: output.conformance,
                     decisions: output.decisions,
                 },
-                Err(reason) if budget_signaled => SynthesisOutcome::BudgetExhausted {
-                    reason: format!(
-                        "turn budget exhausted before the session produced synthesis output ({reason})"
-                    ),
-                },
-                Err(reason) => SynthesisOutcome::InvalidOutput { reason },
+                Err(reason) => {
+                    let reason = match &final_finish_reason {
+                        Some(finish_reason) => {
+                            format!("{reason} [finish_reason: {finish_reason}]")
+                        }
+                        None => reason,
+                    };
+                    if budget_signaled {
+                        SynthesisOutcome::BudgetExhausted {
+                            reason: format!(
+                                "turn budget exhausted before the session produced synthesis output ({reason})"
+                            ),
+                        }
+                    } else {
+                        SynthesisOutcome::InvalidOutput { reason }
+                    }
+                }
             }
         }
         DriveOutcome::Failed {
@@ -718,6 +732,13 @@ struct RawDecision {
 
 /// Parse and reconcile the synthesizer's final text.
 ///
+/// The text-to-JSON step tolerates a markdown fence or a prose
+/// preamble around the object (CHOMP-99, via
+/// [`crate::output_parse`]); the envelope validation and the
+/// reconciliation below are unchanged, and a parse failure's error
+/// carries a bounded redacted excerpt of the raw output so the
+/// outage record shows what the model actually returned.
+///
 /// Reconciliation is the mechanical half of principle 6: every
 /// producer appears exactly once; `merged-into` targets exist in the
 /// final array; downgrades and drops carry reasons; every final
@@ -733,8 +754,13 @@ pub fn parse_synthesis_output(
     text: &str,
     clustered: &[ClusteredFinding],
 ) -> Result<SynthesisOutput, String> {
-    let envelope: SynthesisEnvelope = serde_json::from_str(text)
-        .map_err(|error| format!("synthesis output is not the synthesis envelope: {error}"))?;
+    let envelope: SynthesisEnvelope =
+        serde_json::from_str(crate::output_parse::extract_json_payload(text)).map_err(|error| {
+            format!(
+                "synthesis output is not the synthesis envelope: {error}; {}",
+                crate::output_parse::failure_excerpt(text)
+            )
+        })?;
     if envelope.summary.trim().is_empty() {
         return Err("synthesis output carries an empty summary".to_string());
     }
@@ -1633,6 +1659,39 @@ mod session_tests {
             "Does the caller ever pass an empty string?"
         );
         assert_eq!(logged[0].outcome, FollowupOutcome::Completed);
+    }
+
+    #[test]
+    fn parse_tolerates_fences_and_preamble_but_not_garbage() {
+        // CHOMP-99: the model wraps its envelope in a fence or a
+        // prose preamble despite the prompt; extraction recovers the
+        // object and the envelope validation runs unchanged.
+        let bare = "{\"summary\": \"s\", \"findings\": [], \"decisions\": []}";
+        for wrapped in [
+            format!("```json\n{bare}\n```"),
+            format!("```\n{bare}\n```"),
+            format!("Adjudication complete.\n{bare}"),
+            format!("Adjudication complete.\n```json\n{bare}\n```"),
+        ] {
+            let output = parse_synthesis_output(&wrapped, &[])
+                .unwrap_or_else(|error| panic!("wrapped output must parse: {error}"));
+            assert_eq!(output.summary, "s");
+        }
+        // Garbage still fails, and the failure carries the raw
+        // excerpt so the outage record shows what came back.
+        let error = parse_synthesis_output("The change looks fine to me.", &[])
+            .expect_err("prose without an object must fail");
+        assert!(error.contains("not the synthesis envelope"), "{error}");
+        assert!(error.contains("raw output"), "{error}");
+        assert!(error.contains("The change looks fine to me."), "{error}");
+        // Envelope strictness is unchanged: an unknown key inside a
+        // fence still fails.
+        let error = parse_synthesis_output(
+            "```json\n{\"summary\": \"s\", \"findings\": [], \"decisions\": [], \"sources\": []}\n```",
+            &[],
+        )
+        .expect_err("unknown keys must still fail");
+        assert!(error.contains("synthesis envelope"), "{error}");
     }
 
     #[test]

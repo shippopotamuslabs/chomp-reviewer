@@ -36,7 +36,17 @@ pub enum DriveOutcome {
     /// tool calls disallowed — its turn-budget enforcement — which
     /// callers use to tell a budget-exhausted finish (the engine's
     /// fallback text instead of session output) from a real one.
-    Finished { budget_signaled: bool },
+    /// `final_finish_reason` is the finish reason of the last model
+    /// response the session consumed, rendered as text (the port's
+    /// `FinishReason` has no equality derives, and the rendered form
+    /// is what failure records carry anyway), recorded so a parse
+    /// failure on the final text can be diagnosed (a truncated answer
+    /// points at the output budget, a stopped one at the model)
+    /// (CHOMP-99).
+    Finished {
+        budget_signaled: bool,
+        final_finish_reason: Option<String>,
+    },
     /// The engine failed the session, or the driver itself refused an
     /// action. `reason` is the rendered failure.
     Failed {
@@ -62,6 +72,7 @@ pub fn drive_session(
     executor: &Arc<dyn ToolExecutor + Send + Sync>,
     deadline: Option<std::time::Instant>,
 ) -> DriveOutcome {
+    let mut final_finish_reason = None;
     for _ in 0..MAX_DRIVE_STEPS {
         if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
             return DriveOutcome::TimedOut {
@@ -70,7 +81,15 @@ pub fn drive_session(
         }
         match engine.next_action(handle) {
             AgentAction::CallModel(request) => match transport.complete_model_turn(&request) {
-                Ok(response) => engine.submit_model_response(handle, response),
+                Ok(response) => {
+                    final_finish_reason = Some(match &response.finish_reason {
+                        agent_core::turn_io::FinishReason::Stop => "stop".to_string(),
+                        agent_core::turn_io::FinishReason::ToolUse => "tool_use".to_string(),
+                        agent_core::turn_io::FinishReason::MaxTokens => "max_tokens".to_string(),
+                        agent_core::turn_io::FinishReason::Other(other) => other.clone(),
+                    });
+                    engine.submit_model_response(handle, response)
+                }
                 Err(error) => engine.submit_model_turn_failure(handle, error.to_failure_report()),
             },
             AgentAction::ExecuteTools(calls) => {
@@ -90,6 +109,7 @@ pub fn drive_session(
             AgentAction::Finished => {
                 return DriveOutcome::Finished {
                     budget_signaled: budget_signaled(engine, handle),
+                    final_finish_reason,
                 };
             }
             AgentAction::Failed(error) => {
