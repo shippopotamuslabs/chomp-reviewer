@@ -12,6 +12,7 @@
 mod contract;
 mod fan_out;
 mod host;
+mod output_parse;
 mod outputs;
 mod pr_agent;
 mod sessions;

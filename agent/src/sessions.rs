@@ -244,7 +244,10 @@ fn run_lens_session(
     };
 
     match drive_session(&engine, &handle, transport, executor, deadline) {
-        DriveOutcome::Finished { budget_signaled } => {
+        DriveOutcome::Finished {
+            budget_signaled,
+            final_finish_reason,
+        } => {
             let snapshot = engine.export_snapshot(&handle);
             let Some(final_text) = snapshot
                 .session
@@ -260,12 +263,23 @@ fn run_lens_session(
             };
             match parse_lens_output(&final_text) {
                 Ok((findings, note)) => LensOutcome::Completed { findings, note },
-                Err(reason) if budget_signaled => LensOutcome::BudgetExhausted {
-                    reason: format!(
-                        "turn budget exhausted before the session produced findings ({reason})"
-                    ),
-                },
-                Err(reason) => LensOutcome::InvalidOutput { reason },
+                Err(reason) => {
+                    let reason = match &final_finish_reason {
+                        Some(finish_reason) => {
+                            format!("{reason} [finish_reason: {finish_reason}]")
+                        }
+                        None => reason,
+                    };
+                    if budget_signaled {
+                        LensOutcome::BudgetExhausted {
+                            reason: format!(
+                                "turn budget exhausted before the session produced findings ({reason})"
+                            ),
+                        }
+                    } else {
+                        LensOutcome::InvalidOutput { reason }
+                    }
+                }
             }
         }
         DriveOutcome::Failed {
@@ -571,12 +585,22 @@ struct LensEnvelope {
 }
 
 /// Parse and validate a session's final text against the lens output
-/// contract. Anything but a JSON envelope object holding a
+/// contract. The text-to-JSON step tolerates a markdown fence or a
+/// prose preamble around the object (CHOMP-99, via
+/// [`crate::output_parse`]); the envelope validation itself is
+/// unchanged. Anything but a JSON envelope object holding a
 /// well-formed findings array is an error — the caller turns it
-/// into an invalid-output outcome, never a silent empty result.
+/// into an invalid-output outcome, never a silent empty result —
+/// and the error carries a bounded redacted excerpt of the raw
+/// output so the failure is diagnosable from the decision log.
 fn parse_lens_output(text: &str) -> Result<(Vec<Finding>, Option<String>), String> {
-    let envelope: LensEnvelope = serde_json::from_str(text.trim())
-        .map_err(|error| format!("session output is not a valid findings envelope: {error}"))?;
+    let envelope: LensEnvelope =
+        serde_json::from_str(crate::output_parse::extract_json_payload(text)).map_err(|error| {
+            format!(
+                "session output is not a valid findings envelope: {error}; {}",
+                crate::output_parse::failure_excerpt(text)
+            )
+        })?;
     let findings = envelope.findings;
     for finding in &findings {
         if finding.line_start < 1 || finding.line_end < finding.line_start {
@@ -1562,6 +1586,34 @@ mod tests {
             "\"title\": \"\"",
         ));
         assert!(parse_lens_output(&bad).is_err());
+    }
+
+    #[test]
+    fn lens_output_tolerates_fences_and_preamble_but_not_garbage() {
+        // CHOMP-99: a fenced or preamble-wrapped envelope parses
+        // exactly like the bare object.
+        let bare = envelope(CLASS1_FINDING);
+        for wrapped in [
+            format!("```json\n{bare}\n```"),
+            format!("```\n{bare}\n```"),
+            format!("Reviewing the diff now.\n{bare}"),
+            format!("Reviewing the diff now.\n```json\n{bare}\n```"),
+        ] {
+            let (findings, _) = parse_lens_output(&wrapped)
+                .unwrap_or_else(|error| panic!("wrapped output must parse: {error}"));
+            assert_eq!(findings.len(), 1);
+            assert_eq!(findings[0].file, "src/parse.rs");
+        }
+        // Garbage still fails, and the failure carries the raw
+        // excerpt so the record shows what came back.
+        let error = parse_lens_output("The change looks correct to me.")
+            .expect_err("prose without an object must fail");
+        assert!(error.contains("not a valid findings envelope"), "{error}");
+        assert!(error.contains("raw output"), "{error}");
+        assert!(error.contains("The change looks correct to me."), "{error}");
+        // Envelope strictness is unchanged: an unknown key inside a
+        // fence still fails.
+        assert!(parse_lens_output("```json\n{\"findings\":[],\"extra\":1}\n```").is_err());
     }
 
     #[test]

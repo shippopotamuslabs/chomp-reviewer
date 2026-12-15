@@ -100,6 +100,7 @@ pub use self::definitions::{
     SYNTHESIS_SCHEMA_JSON, SYNTHESIS_TOOL_NAMES, TOOLS_SCHEMA_JSON, TOOL_NAMES,
 };
 pub use self::error::ToolError;
+pub use self::redaction::redact_text;
 
 /// Maximum lines one `read_file` call returns.
 const MAX_READ_LINES: usize = 200;
