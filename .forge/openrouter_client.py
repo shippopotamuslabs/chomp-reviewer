@@ -73,21 +73,14 @@ def _rate_limit_delay(attempt, error):
     return delay
 
 
-def call_openrouter(api_key, model, prompt, max_tokens=MAX_TOKENS):
-    """Call OpenRouter chat completions API. Returns the response content.
+def _post_chat_completion(api_key, data):
+    """POST one chat-completions payload; return the parsed response.
 
     Raises RuntimeError on failure. HTTP 429 responses are retried with
     exponential backoff (honoring Retry-After) up to
     RATE_LIMIT_MAX_ATTEMPTS total attempts before raising.
     """
     url = "https://openrouter.ai/api/v1/chat/completions"
-    data = {
-        "model": model,
-        "messages": [{"role": "user", "content": prompt}],
-        "max_tokens": max_tokens,
-        "temperature": 0.1,
-        "reasoning": {"effort": REASONING_EFFORT},
-    }
     for attempt in range(RATE_LIMIT_MAX_ATTEMPTS):
         req = urllib.request.Request(
             url,
@@ -101,8 +94,7 @@ def call_openrouter(api_key, model, prompt, max_tokens=MAX_TOKENS):
         )
         try:
             with urllib.request.urlopen(req, timeout=300) as resp:
-                result = json.load(resp)
-                return result["choices"][0]["message"]["content"]
+                return json.load(resp)
         except urllib.error.HTTPError as e:
             try:
                 body = e.read().decode()[:2000]
@@ -120,3 +112,97 @@ def call_openrouter(api_key, model, prompt, max_tokens=MAX_TOKENS):
                 f"OpenRouter API call failed: HTTP {e.code}: {body}") from e
         except Exception as e:
             raise RuntimeError(f"OpenRouter API call failed: {e}") from e
+
+
+def call_openrouter(api_key, model, prompt, max_tokens=MAX_TOKENS):
+    """Call OpenRouter chat completions API. Returns the response content.
+
+    Raises RuntimeError on failure (429s retried inside
+    _post_chat_completion).
+    """
+    data = {
+        "model": model,
+        "messages": [{"role": "user", "content": prompt}],
+        "max_tokens": max_tokens,
+        "temperature": 0.1,
+        "reasoning": {"effort": REASONING_EFFORT},
+    }
+    result = _post_chat_completion(api_key, data)
+    return result["choices"][0]["message"]["content"]
+
+
+def _run_tool_call(tool_handler, call):
+    """Execute one model tool call; always returns a result string.
+
+    Soft errors by convention: unparseable arguments and handler
+    exceptions become error text the model can retry from, never an
+    exception that kills the caller's run.
+    """
+    function = call.get("function") or {}
+    name = function.get("name") or ""
+    raw_args = function.get("arguments")
+    if raw_args is None:
+        raw_args = "{}"
+    try:
+        arguments = (json.loads(raw_args) if isinstance(raw_args, str)
+                     else raw_args)
+    except ValueError:
+        return ("ERROR: tool arguments were not valid JSON: "
+                + str(raw_args)[:200])
+    if not isinstance(arguments, dict):
+        return "ERROR: tool arguments must be a JSON object."
+    try:
+        result = tool_handler(name, arguments)
+    except Exception as e:
+        return f"ERROR: tool {name} failed: {e}"
+    return result if isinstance(result, str) else json.dumps(result)
+
+
+def call_openrouter_with_tools(api_key, model, prompt, tools, tool_handler,
+                               max_tokens=MAX_TOKENS, max_tool_rounds=8):
+    """Call OpenRouter with function tools; run the tool-call round trip.
+
+    tools is the OpenAI-style tool schema list; tool_handler(name,
+    arguments) -> str executes one call. The model may call tools for up
+    to max_tool_rounds rounds; after that, one final tool-less request
+    forces a text answer, so the caller always gets content back.
+    Returns the final message content. Raises RuntimeError on transport
+    failure, like call_openrouter.
+    """
+    messages = [{"role": "user", "content": prompt}]
+
+    def payload(with_tools):
+        data = {
+            "model": model,
+            "messages": messages,
+            "max_tokens": max_tokens,
+            "temperature": 0.1,
+            "reasoning": {"effort": REASONING_EFFORT},
+        }
+        if with_tools:
+            data["tools"] = tools
+        return data
+
+    for _ in range(max_tool_rounds + 1):
+        result = _post_chat_completion(api_key, payload(True))
+        message = result["choices"][0]["message"]
+        tool_calls = message.get("tool_calls") or []
+        if not tool_calls:
+            return message.get("content") or ""
+        messages.append({
+            "role": "assistant",
+            "content": message.get("content"),
+            "tool_calls": tool_calls,
+        })
+        for call in tool_calls:
+            messages.append({
+                "role": "tool",
+                "tool_call_id": call.get("id", ""),
+                "content": _run_tool_call(tool_handler, call),
+            })
+    messages.append({
+        "role": "user",
+        "content": "Tool budget exhausted. Answer now, with text only.",
+    })
+    result = _post_chat_completion(api_key, payload(False))
+    return result["choices"][0]["message"].get("content") or ""
