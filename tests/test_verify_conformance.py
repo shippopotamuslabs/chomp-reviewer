@@ -183,7 +183,7 @@ class VerifyConformanceRecheckTest(unittest.TestCase):
                                side_effect=self._gitlab_notes), \
              mock.patch.object(verify, "fetch_file_at_ref",
                                return_value=("unknown", "")), \
-             mock.patch.object(verify, "call_openrouter",
+             mock.patch.object(verify, "run_verdict_call",
                                side_effect=llm):
             failed = verify.verify_conformance_recheck(
                 **_recheck_kwargs())
@@ -200,7 +200,7 @@ class VerifyConformanceRecheckTest(unittest.TestCase):
     def test_no_section_is_noop_without_post(self):
         with mock.patch.object(verify, "gitlab_request",
                                return_value=[{"body": "no conformance here"}]), \
-             mock.patch.object(verify, "call_openrouter") as llm:
+             mock.patch.object(verify, "run_verdict_call") as llm:
             failed = verify.verify_conformance_recheck(
                 **_recheck_kwargs())
         self.assertFalse(failed)
@@ -210,7 +210,7 @@ class VerifyConformanceRecheckTest(unittest.TestCase):
         rollup = ROLLUP.replace("Overall: partial", "Overall: no linked ticket")
         with mock.patch.object(verify, "gitlab_request",
                                return_value=[{"body": rollup}]), \
-             mock.patch.object(verify, "call_openrouter") as llm:
+             mock.patch.object(verify, "run_verdict_call") as llm:
             failed = verify.verify_conformance_recheck(
                 **_recheck_kwargs())
         self.assertFalse(failed)
@@ -221,7 +221,7 @@ class VerifyConformanceRecheckTest(unittest.TestCase):
                   .replace("[contradicted]", "[addressed]"))
         with mock.patch.object(verify, "gitlab_request",
                                return_value=[{"body": rollup}]), \
-             mock.patch.object(verify, "call_openrouter") as llm:
+             mock.patch.object(verify, "run_verdict_call") as llm:
             failed = verify.verify_conformance_recheck(
                 **_recheck_kwargs())
         self.assertFalse(failed)
@@ -238,7 +238,7 @@ class VerifyConformanceRecheckTest(unittest.TestCase):
             gl.side_effect = fake_gitlab
             with mock.patch.object(verify, "fetch_file_at_ref",
                                    return_value=("unknown", "")), \
-                 mock.patch.object(verify, "call_openrouter",
+                 mock.patch.object(verify, "run_verdict_call",
                                    return_value='{"verdict": "ADDRESSED", "reason": "ok"}'):
                 failed = verify.verify_conformance_recheck(
                     **_recheck_kwargs(dry_run=True))
@@ -254,7 +254,7 @@ class VerifyConformanceRecheckTest(unittest.TestCase):
                                side_effect=fake_gitlab), \
              mock.patch.object(verify, "fetch_file_at_ref",
                                return_value=("unknown", "")), \
-             mock.patch.object(verify, "call_openrouter",
+             mock.patch.object(verify, "run_verdict_call",
                                return_value='{"verdict": "ADDRESSED", "reason": "ok"}'):
             failed = verify.verify_conformance_recheck(
                 **_recheck_kwargs())
@@ -275,7 +275,7 @@ class VerifyConformanceRecheckTest(unittest.TestCase):
                                side_effect=fake_gitlab), \
              mock.patch.object(verify, "fetch_file_at_ref",
                                return_value=("unknown", "")), \
-             mock.patch.object(verify, "call_openrouter",
+             mock.patch.object(verify, "run_verdict_call",
                                side_effect=llm):
             failed = verify.verify_conformance_recheck(
                 **_recheck_kwargs())
@@ -297,7 +297,7 @@ class VerifyConformanceRecheckTest(unittest.TestCase):
                                "github_request",
                                side_effect=lambda *a, **k: posted.append(
                                    k.get("data")) or {}), \
-             mock.patch.object(verify, "call_openrouter",
+             mock.patch.object(verify, "run_verdict_call",
                                return_value='{"verdict": "ADDRESSED", "reason": "ok"}'):
             failed = verify.verify_conformance_recheck(
                 **_recheck_kwargs(platform="github"))

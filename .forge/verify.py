@@ -19,6 +19,7 @@ Environment:
 """
 import argparse
 import json
+import math
 import os
 import re
 import sys
@@ -27,7 +28,7 @@ import urllib.error
 import urllib.parse
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from openrouter_client import get_model, call_openrouter
+from openrouter_client import get_model, call_openrouter_with_tools
 import github_backend
 
 
@@ -553,6 +554,199 @@ def select_diff_for_finding(diff, finding_body):
     return truncate_marked(diff, 8000)
 
 
+FETCH_DIFF_TOOL_NAME = "fetch_diff"
+FETCH_DIFF_CALL_CAP = 3
+FETCH_DIFF_MAX_ROUNDS = 6
+
+FETCH_DIFF_TOOL = {
+    "type": "function",
+    "function": {
+        "name": FETCH_DIFF_TOOL_NAME,
+        "description": (
+            "Fetch the diff hunks for one file changed in this PR, by "
+            "repo-relative path. Only files in the PR's changed-file list "
+            "can be fetched."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": (
+                        "Repo-relative path of a changed file, exactly as "
+                        "listed in the prompt's changed-file list."
+                    ),
+                },
+            },
+            "required": ["path"],
+        },
+    },
+}
+
+FETCH_DIFF_GUIDANCE = (
+    "- If the verdict turns on a changed file whose hunks are not already "
+    "in the evidence above, call fetch_diff with its path from the "
+    "changed-file list instead of judging it unseen."
+)
+
+
+_PATH_TOKEN_SPLIT_RE = re.compile(r"[/._]+")
+
+
+def _path_tokens(path):
+    """Tokenize a repo path for BM25: split on /, ., _ and lowercase."""
+    return [t for t in _PATH_TOKEN_SPLIT_RE.split((path or "").lower()) if t]
+
+
+def rank_paths_bm25(query, paths):
+    """Rank candidate paths against a query path with BM25 over tokens.
+
+    Returns [(path, score)] sorted by score descending, path ascending
+    for determinism. Zero-overlap candidates score 0.
+    """
+    docs = [_path_tokens(p) for p in paths]
+    n = len(docs)
+    if not n:
+        return []
+    doc_freq = {}
+    for doc in docs:
+        for token in set(doc):
+            doc_freq[token] = doc_freq.get(token, 0) + 1
+    avg_len = (sum(len(d) for d in docs) / n) or 1.0
+    query_tokens = _path_tokens(query)
+    scored = []
+    for path, doc in zip(paths, docs):
+        term_freq = {}
+        for token in doc:
+            term_freq[token] = term_freq.get(token, 0) + 1
+        score = 0.0
+        for token in query_tokens:
+            freq = term_freq.get(token, 0)
+            if not freq:
+                continue
+            idf = math.log(1 + (n - doc_freq[token] + 0.5)
+                           / (doc_freq[token] + 0.5))
+            norm = 1 - 0.75 + 0.75 * len(doc) / avg_len
+            score += idf * (freq * 2.5) / (freq + 1.5 * norm)
+        scored.append((path, score))
+    scored.sort(key=lambda item: (-item[1], item[0]))
+    return scored
+
+
+def is_plausible_path_match(query, matched, paths):
+    """True when a BM25 winner plausibly is the file the model meant.
+
+    Requires a shared token that is distinctive within the changed set
+    (present in at most half of the changed paths): sharing only
+    ubiquitous tokens (src, main, a common extension) is not evidence
+    the winner is the intended file.
+    """
+    shared = set(_path_tokens(query)) & set(_path_tokens(matched))
+    if not shared:
+        return False
+    limit = max(1, len(paths) // 2)
+    for token in shared:
+        holders = sum(1 for p in paths if token in set(_path_tokens(p)))
+        if holders <= limit:
+            return True
+    return False
+
+
+class FetchDiffTool:
+    """The verifier's one tool: fetch_diff over the PR's changed files.
+
+    The closed set is enforced here, in code, not by prompt: only files
+    the current diff changes can be served, and the hunks come from that
+    same diff, so a fetch adds no network reads and always matches the
+    head being judged. Every failure is a soft error string — the model
+    may retry with a corrected name, and the verdict call completes
+    regardless (CHOMP-101).
+    """
+
+    def __init__(self, diff, changed_files, cap=FETCH_DIFF_CALL_CAP):
+        self._sections = {}
+        for new_path, section in split_diff_sections(diff):
+            self._sections.setdefault(new_path, section)
+        self._changed = list(changed_files)
+        self._cap = cap
+        self.calls = 0
+        self.served = []
+        self.fallbacks = []
+        self.misses = []
+
+    def __call__(self, name, arguments):
+        if name != FETCH_DIFF_TOOL_NAME:
+            return (f"ERROR: unknown tool {name!r}; the only tool is "
+                    f"{FETCH_DIFF_TOOL_NAME}.")
+        self.calls += 1
+        if self.calls > self._cap:
+            return (f"ERROR: {FETCH_DIFF_TOOL_NAME} call limit "
+                    f"({self._cap}) reached for this finding. Judge from "
+                    "the evidence already shown.")
+        requested = (arguments or {}).get("path")
+        if not isinstance(requested, str) or not requested.strip():
+            return ("ERROR: fetch_diff needs a non-empty 'path' argument: "
+                    "the repo-relative path of a changed file, as listed "
+                    "in the prompt.")
+        requested = requested.strip()
+        matched = self._exact_match(requested)
+        if matched is not None:
+            self.served.append(matched)
+            return self._serve(matched)
+        ranked = rank_paths_bm25(requested, self._changed)
+        if ranked and ranked[0][1] > 0 and is_plausible_path_match(
+                requested, ranked[0][0], self._changed):
+            matched = ranked[0][0]
+            self.served.append(matched)
+            self.fallbacks.append((requested, matched))
+            return (f"[fetch_diff: no exact match for {requested!r}; "
+                    f"closest changed file is {matched!r} — showing its "
+                    f"diff]\n" + self._serve(matched))
+        self.misses.append(requested)
+        closest = ", ".join(path for path, _ in ranked[:3]) or "(none)"
+        return (f"ERROR: {requested!r} is not a file changed in this PR, "
+                "and no changed file is a close match. Closest "
+                f"candidates: {closest}. Retry with an exact path from "
+                "the changed-file list in the prompt, or judge from the "
+                "evidence shown.")
+
+    def _exact_match(self, requested):
+        """Exact changed path, or a unique suffix (partial-path) match."""
+        if requested in self._sections:
+            return requested
+        suffix = [p for p in self._changed
+                  if p.endswith("/" + requested)]
+        if len(suffix) == 1:
+            return suffix[0]
+        return None
+
+    def _serve(self, path):
+        return truncate_marked(self._sections[path], DIFF_BUDGET_CHARS)
+
+    def usage_summary(self):
+        """One log line of fetch usage, recorded per verdict (CHOMP-101)."""
+        return (f"fetch_diff usage: calls={self.calls} "
+                f"served={self.served} fallbacks={self.fallbacks} "
+                f"misses={self.misses}")
+
+
+def run_verdict_call(api_key, model, prompt, diff, changed_files):
+    """One verdict call with the fetch_diff pressure valve (CHOMP-101).
+
+    The model starts from the assembled evidence; fetch_diff lets it
+    pull hunks for a changed file the evidence set missed. Fetch usage
+    is logged per verdict so a rising fetch rate reads as assembly
+    feedback in the job log, not anecdote.
+    """
+    tool = FetchDiffTool(diff, changed_files)
+    response = call_openrouter_with_tools(
+        api_key, model, prompt, [FETCH_DIFF_TOOL], tool,
+        max_tool_rounds=FETCH_DIFF_MAX_ROUNDS)
+    if tool.calls:
+        print(f"  {tool.usage_summary()}", file=sys.stderr)
+    return response
+
+
 VERDICT_EVIDENCE_GUIDANCE = """- The evidence shows the finding's cited files, their conventional companions, and the files the finding names; the changed-files list names every file this PR changes. A changed file whose content is not shown must not be described as unchanged or unmodified — judge only from what is shown.
 - A value built by interpolation or concatenation from a named constant (for example "...{${SomeConstant}}") derives from that constant; it is not a hardcoded literal."""
 
@@ -578,6 +772,7 @@ Determine if the finding has been ADDRESSED by the changes in the diff.
 - NOT_ADDRESSED: The diff does not fix the issue, the issue is still present, or you cannot determine from the diff alone.
 - The diff is net vs target: code the MR added and then removed shows NO removal hunk. The final-state section is ground truth for whether cited code still exists — absence there plus the recommended fix elsewhere is ADDRESSED, even when the diff shows no removal.
 {VERDICT_EVIDENCE_GUIDANCE}
+{FETCH_DIFF_GUIDANCE}
 
 Line overlap alone is NOT sufficient — you must verify the semantic fix. For example, if the finding was "missing null check on line 42" and the diff touches line 42 but doesn't add a null check, it is NOT_ADDRESSED.
 
@@ -634,15 +829,19 @@ def open_conformance_criteria(criteria):
             if c.get("status", "").strip() in CONFORMANCE_OPEN_STATUSES]
 
 
-def build_conformance_prompt(criterion_text, evidence):
+def build_conformance_prompt(criterion_text, evidence, changed_files=None):
     """Build the re-check prompt for one conformance criterion."""
+    manifest = ""
+    if changed_files:
+        manifest = ("\n\n## Files changed in this PR (names only)\n"
+                    + "\n".join(f"- {p}" for p in changed_files))
     return f"""You are re-checking whether a ticket conformance criterion is now addressed by new changes.
 
 ## Criterion (from the review's Ticket conformance section)
 {criterion_text}
 
 ## Diff under review (changes scoped to this criterion's files)
-{evidence}
+{evidence}{manifest}
 
 ## Task
 Determine if the criterion is now ADDRESSED by the changes in the evidence.
@@ -651,6 +850,7 @@ Determine if the criterion is now ADDRESSED by the changes in the evidence.
 - NOT_ADDRESSED: The requirement is still not met, the code still contradicts it, or you cannot determine this from the evidence alone.
 - The diff is net vs target: code the MR added and then removed shows NO removal hunk. The final-state section is ground truth for whether cited code still exists — absence there plus the required behavior elsewhere is ADDRESSED, even when the diff shows no removal.
 {VERDICT_EVIDENCE_GUIDANCE}
+{FETCH_DIFF_GUIDANCE}
 
 Respond with ONLY a JSON object:
 {{"verdict": "ADDRESSED", "reason": "brief explanation"}}
@@ -766,6 +966,7 @@ def verify_conformance_recheck(platform, api_url, project_id, iid, sha, diff,
 
     print(f"Re-checking {len(pending)} open conformance criteria...",
           file=sys.stderr)
+    changed_files = [p for p, _ in split_diff_sections(diff)]
     results = []
     for criterion in pending:
         text = criterion["criterion"]
@@ -783,9 +984,11 @@ def verify_conformance_recheck(platform, api_url, project_id, iid, sha, diff,
             )
         if final_state:
             evidence = evidence + "\n\n" + final_state
-        prompt = build_conformance_prompt(text, evidence)
+        prompt = build_conformance_prompt(text, evidence,
+                                          changed_files=changed_files)
         try:
-            response = call_openrouter(api_key, model, prompt)
+            response = run_verdict_call(api_key, model, prompt, diff,
+                                        changed_files)
         except Exception as e:
             print(f"  ERROR: conformance LLM call failed for "
                   f"{criterion['criterion'][:80]}: {e}", file=sys.stderr)
@@ -933,7 +1136,8 @@ def main():
 
         print(f"Verifying discussion {disc_id}...", file=sys.stderr)
         try:
-            response = call_openrouter(api_key, model, prompt)
+            response = run_verdict_call(api_key, model, prompt, diff,
+                                        changed_files)
         except Exception as e:
             print(f"  WARNING: LLM call failed for {disc_id}: {e}", file=sys.stderr)
             not_addressed += 1
