@@ -303,6 +303,14 @@ def update_rollup_currency(platform, api_url, project_id, iid, sha, token,
 
 
 FOCUS_FILES_RE = re.compile(r"((?:[\w\-.]+/)*[\w\-.]+?\.\w+)\[L?\d+(?:-\d+)?\]")
+# Bare path citations inside the Fix Focus Areas section: entries there
+# are file paths by construction, with or without the [N-M] suffix the
+# bracket pattern requires (CHOMP-100). The lookbehind keeps URL hosts
+# (https://example.com/...) from matching as paths, and the extension
+# must start with a letter so version strings (v1.0.9) never match.
+FOCUS_AREA_PATH_RE = re.compile(
+    r"(?<![\w\-./])((?:[\w\-.]+/)*[\w\-.]+\.[A-Za-z]\w{0,5})"
+    r"(?:\[L?\d+(?:-\d+)?\])?")
 DIFF_BUDGET_CHARS = 30000
 
 
@@ -329,20 +337,119 @@ def split_diff_sections(diff):
     return sections
 
 
+def _fix_focus_section(finding_body):
+    """Return the text of the finding's ## Fix Focus Areas section.
+
+    The section lives inside the Agent Prompt code block and runs to the
+    next same-level heading (## Recommended Fix) or the end of the body.
+    """
+    marker = "## Fix Focus Areas"
+    idx = finding_body.find(marker)
+    if idx < 0:
+        return ""
+    rest = finding_body[idx + len(marker):]
+    end = rest.find("\n## ")
+    if end >= 0:
+        rest = rest[:end]
+    return rest
+
+
 def extract_focus_files(finding_body):
     """Extract repo-relative file paths cited by a finding.
 
     Findings cite files as `path[N-M]` (Fix Focus Areas) and as
-    `[path[LN-M]](url)` (Code links). Only the file is used — cited line
-    numbers go stale after pushes, so hunks are never filtered by line.
-    Returns deduplicated paths in first-seen order.
+    `[path[LN-M]](url)` (Code links), and — the CHOMP-100 gap — as bare
+    paths in the Fix Focus Areas list, the form companion files (the
+    test class a test-gap fix lands in) are cited in. Only the file is
+    used — cited line numbers go stale after pushes, so hunks are never
+    filtered by line. Returns deduplicated paths in first-seen order.
     """
     seen = []
     for match in FOCUS_FILES_RE.finditer(finding_body):
         path = match.group(1).rstrip(".,;:")
         if path not in seen:
             seen.append(path)
+    for match in FOCUS_AREA_PATH_RE.finditer(_fix_focus_section(finding_body)):
+        path = match.group(1).rstrip(".,;:")
+        if path not in seen:
+            seen.append(path)
     return seen
+
+
+def companion_candidates(path):
+    """Conventional companion files for a cited path.
+
+    A production file under src/main pairs with its test under src/test
+    (same path, Test suffix on the file name) and vice versa. Only
+    candidates the current diff actually changes are used (see
+    evidence_files), so a companion is evidence a fix exists, never a
+    guess at one.
+    """
+    candidates = []
+    if "/src/main/" in path:
+        test_path = path.replace("/src/main/", "/src/test/", 1)
+        stem, dot, ext = test_path.rpartition(".")
+        if dot and not stem.endswith("Test"):
+            candidates.append(stem + "Test." + ext)
+        candidates.append(test_path)
+    elif "/src/test/" in path:
+        main_path = path.replace("/src/test/", "/src/main/", 1)
+        stem, dot, ext = main_path.rpartition(".")
+        if dot and stem.endswith("Test"):
+            candidates.append(stem[:-len("Test")] + "." + ext)
+        candidates.append(main_path)
+    return candidates
+
+
+MENTIONED_STEM_MIN = 8
+MENTIONED_FILES_CAP = 5
+
+
+def prose_named_files(finding_body, changed_paths):
+    """Changed files the finding discusses by class/file name in prose.
+
+    A finding can name a file's class in its description or recommended
+    fix without citing the path (CHOMP-100: ChatNotificationDeepLink was
+    discussed, never cited, and its fix read as "not changed"). A
+    changed file whose name stem appears verbatim in the body is
+    evidence for that finding.
+    """
+    named = []
+    for path in changed_paths:
+        base = path.rsplit("/", 1)[-1]
+        stem = base.rpartition(".")[0]
+        if len(stem) < MENTIONED_STEM_MIN:
+            continue
+        if re.search(r"(?<![\w\-])" + re.escape(stem) + r"(?![\w\-])",
+                     finding_body):
+            named.append(path)
+    return named
+
+
+def evidence_files(finding_body, diff):
+    """Order the files whose current state decides a finding's verdict.
+
+    Cited files first (Fix Focus Areas and Code links, bracketed or
+    bare), then conventional companions the current diff changes (the
+    test class a test-gap fix lands in), then files the finding names in
+    prose that the diff changes. Before CHOMP-100 only bracket-cited
+    files were seen, so any fix landing outside that set verified as
+    NOT_ADDRESSED forever.
+    """
+    focus = extract_focus_files(finding_body)
+    if not diff:
+        return focus
+    changed = [p for p, _ in split_diff_sections(diff)]
+    changed_set = set(changed)
+    ordered = list(focus)
+    for path in focus:
+        for candidate in companion_candidates(path):
+            if candidate in changed_set and candidate not in ordered:
+                ordered.append(candidate)
+    named = [p for p in prose_named_files(finding_body, changed)
+             if p not in ordered]
+    ordered.extend(named[:MENTIONED_FILES_CAP])
+    return ordered
 
 
 def truncate_marked(text, budget):
@@ -425,10 +532,11 @@ def select_diff_for_finding(diff, finding_body):
     A flat head-truncation of a large MR diff drops whole files (e.g. every
     domain file when app/ sorts first), and the LLM then verdicts
     NOT_ADDRESSED with "diff does not touch X" for fixes that are present.
-    Scoping to the cited files keeps each verdict's evidence complete.
+    Scoping to the evidence files (cited, companions, prose-named — see
+    evidence_files) keeps each verdict's evidence complete.
     Falls back to legacy head-truncation when no files are cited.
     """
-    focus = extract_focus_files(finding_body)
+    focus = evidence_files(finding_body, diff)
     if focus:
         by_path = {}
         for new_path, section in split_diff_sections(diff):
@@ -445,15 +553,23 @@ def select_diff_for_finding(diff, finding_body):
     return truncate_marked(diff, 8000)
 
 
-def build_verify_prompt(finding_body, diff):
+VERDICT_EVIDENCE_GUIDANCE = """- The evidence shows the finding's cited files, their conventional companions, and the files the finding names; the changed-files list names every file this PR changes. A changed file whose content is not shown must not be described as unchanged or unmodified — judge only from what is shown.
+- A value built by interpolation or concatenation from a named constant (for example "...{${SomeConstant}}") derives from that constant; it is not a hardcoded literal."""
+
+
+def build_verify_prompt(finding_body, diff, changed_files=None):
     """Build the verification prompt for the LLM."""
+    manifest = ""
+    if changed_files:
+        manifest = ("\n\n## Files changed in this PR (names only)\n"
+                    + "\n".join(f"- {p}" for p in changed_files))
     return f"""You are verifying whether a code review finding has been addressed by a new diff.
 
 ## Finding (from the review discussion)
 {finding_body}
 
 ## Diff under review (MR changes scoped to this finding's files)
-{diff}
+{diff}{manifest}
 
 ## Task
 Determine if the finding has been ADDRESSED by the changes in the diff.
@@ -461,6 +577,7 @@ Determine if the finding has been ADDRESSED by the changes in the diff.
 - ADDRESSED: The diff clearly fixes the issue described in the finding. The problematic code pattern is gone, or the recommended fix has been applied.
 - NOT_ADDRESSED: The diff does not fix the issue, the issue is still present, or you cannot determine from the diff alone.
 - The diff is net vs target: code the MR added and then removed shows NO removal hunk. The final-state section is ground truth for whether cited code still exists — absence there plus the recommended fix elsewhere is ADDRESSED, even when the diff shows no removal.
+{VERDICT_EVIDENCE_GUIDANCE}
 
 Line overlap alone is NOT sufficient — you must verify the semantic fix. For example, if the finding was "missing null check on line 42" and the diff touches line 42 but doesn't add a null check, it is NOT_ADDRESSED.
 
@@ -533,6 +650,7 @@ Determine if the criterion is now ADDRESSED by the changes in the evidence.
 - ADDRESSED: The evidence clearly shows the criterion's requirement is now met. The previously missing behavior exists, or the contradicted claim is now true of the code.
 - NOT_ADDRESSED: The requirement is still not met, the code still contradicts it, or you cannot determine this from the evidence alone.
 - The diff is net vs target: code the MR added and then removed shows NO removal hunk. The final-state section is ground truth for whether cited code still exists — absence there plus the required behavior elsewhere is ADDRESSED, even when the diff shows no removal.
+{VERDICT_EVIDENCE_GUIDANCE}
 
 Respond with ONLY a JSON object:
 {{"verdict": "ADDRESSED", "reason": "brief explanation"}}
@@ -656,12 +774,12 @@ def verify_conformance_recheck(platform, api_url, project_id, iid, sha, diff,
         evidence = select_diff_for_finding(diff, text)
         if platform == "github":
             final_state = build_final_state_block(
-                gh_api, gh_repo, extract_focus_files(text), sha, gh_token,
+                gh_api, gh_repo, evidence_files(text, diff), sha, gh_token,
                 fetcher=github_backend.fetch_file_at_ref,
             )
         else:
             final_state = build_final_state_block(
-                api_url, project_id, extract_focus_files(text), sha, token,
+                api_url, project_id, evidence_files(text, diff), sha, token,
             )
         if final_state:
             evidence = evidence + "\n\n" + final_state
@@ -782,26 +900,36 @@ def main():
     resolve_failed = 0
     reply_failed = 0
 
+    changed_files = [p for p, _ in split_diff_sections(diff)]
+
     for disc in discussions:
         disc_id = disc["id"]
-        body = disc["body"]
+        # Evidence is assembled from the FULL body: the 4000-char prompt
+        # truncation below can amputate the Fix Focus Areas section of a
+        # long finding (the Agent Prompt repeats the description, so the
+        # citations sit near the end), which would blind the evidence to
+        # exactly the files the fix lands in (CHOMP-100).
+        full_body = disc["body"]
+        files = evidence_files(full_body, diff)
+        body = full_body
         # Truncate body if too long (keep the finding description)
         if len(body) > 4000:
             body = body[:4000] + "\n...[truncated]"
 
-        evidence = select_diff_for_finding(diff, body)
+        evidence = select_diff_for_finding(diff, full_body)
         if platform == "github":
             final_state = build_final_state_block(
-                gh_api, gh_repo, extract_focus_files(body), args.sha, gh_token,
+                gh_api, gh_repo, files, args.sha, gh_token,
                 fetcher=github_backend.fetch_file_at_ref,
             )
         else:
             final_state = build_final_state_block(
-                api_url, project_id, extract_focus_files(body), args.sha, gitlab_token,
+                api_url, project_id, files, args.sha, gitlab_token,
             )
         if final_state:
             evidence = evidence + "\n\n" + final_state
-        prompt = build_verify_prompt(body, evidence)
+        prompt = build_verify_prompt(body, evidence,
+                                     changed_files=changed_files)
 
         print(f"Verifying discussion {disc_id}...", file=sys.stderr)
         try:
