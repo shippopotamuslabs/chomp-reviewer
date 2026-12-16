@@ -107,6 +107,8 @@ class ResolvePrContextTest(unittest.TestCase):
         text = _read(WORKFLOW)
         for line in text.splitlines():
             if "github.event.pull_request" in line:
+                if line.lstrip().startswith("#"):
+                    continue  # the header's caller example is a comment
                 self.assertTrue(
                     line.lstrip().startswith("group:"),
                     "event pull_request reference outside the concurrency "
@@ -232,6 +234,10 @@ class CallerSnippetTest(unittest.TestCase):
         self.assertIn(
             "force_review: ${{ github.event_name == 'issue_comment' "
             "&& 'true' || '' }}", text)
+        self.assertIn(
+            "group: chomp-review-${{ github.event.pull_request.number "
+            "|| github.event.issue.number }}", text)
+        self.assertIn("cancel-in-progress: false", text)
         self.assertIn("pr_number: ${{ github.event.issue.number }}", text)
 
     def test_readme_caller_snippet(self):

@@ -163,17 +163,22 @@ jobs:
   # one: pull_request events review (and later pushes verify) as
   # always; issue_comment events run only when the guard approved
   # the mention, and then as a forced fresh review of that PR. The
-  # reusable workflow serializes runs per PR itself (its concurrency
-  # group keys on pr_number for comment runs), so repeated mentions
-  # queue behind the in-flight review instead of racing it. The
-  # reusable workflow also re-checks the head's provenance on a
-  # forced review, so no caller shape can aim one at a fork.
+  # job's concurrency group serializes runs per PR - repeated
+  # mentions queue behind the in-flight review instead of racing
+  # it - and the reusable workflow's own group, keyed the same way,
+  # is the backstop for callers that omit one. The reusable
+  # workflow also re-checks the head's provenance on a forced
+  # review, so no caller shape can aim one at a fork.
   chomp-review:
     needs: chomp-guard
     if: >-
       always() &&
       (github.event_name == 'pull_request' ||
       needs.chomp-guard.outputs.fresh == 'true')
+    concurrency:
+      group: chomp-review-${{ github.event.pull_request.number || github.event.issue.number }}
+      cancel-in-progress: false
+      queue: max
     uses: shippopotamuslabs/chomp-reviewer/.github/workflows/chomp-review.yml@<sha> # v2.8.1
     with:
       chomp_agent: "on"
