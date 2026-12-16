@@ -14,8 +14,12 @@ with carryover.py, and posts the fresh review with
 
 Run:  python3 -m unittest discover -s tests -v
 """
+import json
 import os
 import re
+import subprocess
+import sys
+import tempfile
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -76,6 +80,14 @@ class ResolvePrContextTest(unittest.TestCase):
                       "github_backend.get_pull_request")
         self.assertIn('PR_NUMBER_INPUT: ${{ inputs.pr_number }}', body)
         self.assertIn('pr.get("state") != "open"', body)
+        self.assertIn('FORCE_REVIEW: ${{ inputs.force_review }}', body)
+        self.assertIn('os.environ.get("FORCE_REVIEW") == "true"', body,
+                      "the provenance check must bind on forced reviews")
+        self.assertIn('head.get("repo")', body)
+        self.assertIn('base.get("repo")', body)
+        self.assertIn("head_repo != base_repo", body,
+                      "a forced review must compare head and base repos")
+        self.assertIn("never runs on a fork head", body)
         self.assertIn("not open; a fresh", body,
                       "a non-open PR must fail the step with a clear error")
         for output in ("number", "head_sha", "head_ref", "base_ref",
@@ -186,32 +198,126 @@ class MasterFreshBranchTest(unittest.TestCase):
 
 
 class CallerSnippetTest(unittest.TestCase):
-    """The @chomp caller job is documented in both the README example
-    and the reusable workflow's header comment, in each doc's style."""
+    """The caller shape is documented in both the README example and
+    the reusable workflow's header comment, in each doc's style: a
+    secret-free guard job that vets the @chomp mention, and ONE review
+    job for both triggers, so the pin lives in exactly one place."""
 
-    def _assert_snippet(self, text, tag):
-        self.assertIn("chomp-fresh-review:", text)
-        self.assertIn("issue_comment:", text)
-        self.assertIn("types: [created]", text)
-        self.assertIn("github.event_name == 'issue_comment'", text)
-        self.assertIn("github.event.issue.pull_request", text)
-        self.assertIn("github.event.issue.state == 'open'", text)
-        self.assertIn("contains(github.event.comment.body, '@chomp')", text)
-        self.assertIn(
-            'contains(fromJSON(\'["OWNER", "MEMBER", "COLLABORATOR"]\'), '
-            'github.event.comment.author_association)', text)
-        self.assertIn('force_review: "true"', text)
-        self.assertIn("pr_number: ${{ github.event.issue.number }}", text)
-        self.assertIn("if: github.event_name == 'pull_request'", text)
+    def _assert_snippet(self, text, ref):
+        self.assertIn("chomp-guard:", text)
+        self.assertNotIn("chomp-fresh-review:", text)
+        self.assertEqual(
+            text.count("chomp-review.yml@"), 1,
+            "the caller must carry exactly one reusable-workflow pin")
         self.assertIn(
             "uses: shippopotamuslabs/chomp-reviewer/.github/workflows/"
-            "chomp-review.yml@%s" % tag, text)
+            "chomp-review.yml@%s" % ref, text)
+        # Guard: event gate, bot exclusion, association allowlist,
+        # anchored command, fork refusal - all before any secret.
+        self.assertIn("if: github.event_name == 'issue_comment'", text)
+        self.assertIn("COMMENTER_TYPE: ${{ github.event.comment.user.type }}",
+                      text)
+        self.assertIn('os.environ.get("COMMENTER_TYPE") == "Bot"', text)
+        self.assertIn('"OWNER", "MEMBER", "COLLABORATOR"', text)
+        self.assertIn('re.match(r"@chomp\\b", body)', text)
+        self.assertIn("the PR head lives in", text)
+        self.assertIn("never runs on a fork head", text)
+        # Single review job: folded guard covering both triggers,
+        # force/pr_number derived from the event.
+        self.assertIn("needs: chomp-guard", text)
+        self.assertIn("if: >-", text)
+        self.assertIn("always() &&", text)
+        self.assertIn("github.event_name == 'pull_request' ||", text)
+        self.assertIn("needs.chomp-guard.outputs.fresh == 'true'", text)
+        self.assertIn(
+            "force_review: ${{ github.event_name == 'issue_comment' "
+            "&& 'true' || '' }}", text)
+        self.assertIn("pr_number: ${{ github.event.issue.number }}", text)
 
     def test_readme_caller_snippet(self):
-        self._assert_snippet(_read(README), "v2.1.0")
+        self._assert_snippet(_read(README), "<sha> # v2.8.1")
 
     def test_workflow_header_caller_snippet(self):
-        self._assert_snippet(_read(WORKFLOW), "<tag>")
+        self._assert_snippet(_read(WORKFLOW), "<sha> # vX.Y.Z")
+
+
+def _prctx_script():
+    steps = dict(_steps(_read(WORKFLOW)))
+    body = steps["Resolve PR context"]
+    script = body.split("<<'PY'", 1)[1]
+    script = script.split("\n          PY", 1)[0]
+    lines = [ln[10:] if ln.startswith("          ") else ln
+             for ln in script.splitlines()]
+    return "\n".join(lines) + "\n"
+
+
+def _run_prctx(tmp, pr, force_review):
+    event_path = os.path.join(tmp, "event.json")
+    with open(event_path, "w", encoding="utf-8") as fh:
+        json.dump({"pull_request": pr}, fh)
+    out_path = os.path.join(tmp, "outputs.txt")
+    script_path = os.path.join(tmp, "prctx.py")
+    with open(script_path, "w", encoding="utf-8") as fh:
+        fh.write(_prctx_script())
+    env = dict(os.environ)
+    env.update({
+        "GITHUB_EVENT_PATH": event_path,
+        "GITHUB_OUTPUT": out_path,
+        "PR_NUMBER_INPUT": "",
+        "FORCE_REVIEW": force_review,
+    })
+    proc = subprocess.run(
+        [sys.executable, script_path],
+        capture_output=True, text=True, cwd=tmp, env=env)
+    outputs = ""
+    if os.path.exists(out_path):
+        with open(out_path, encoding="utf-8") as fh:
+            outputs = fh.read()
+    return proc, outputs
+
+
+def _pr(head_repo):
+    return {
+        "number": 7,
+        "state": "open",
+        "title": "t",
+        "body": "b",
+        "head": {"sha": "abc123", "ref": "feature",
+                 "repo": {"full_name": head_repo} if head_repo else None},
+        "base": {"sha": "def456", "ref": "main",
+                 "repo": {"full_name": "shippopotamuslabs/enclave"}},
+    }
+
+
+class ResolvePrContextProvenanceExecTest(unittest.TestCase):
+    """Execute the prctx step's Python: a forced review must refuse a
+    fork head (and a deleted fork) and accept a same-repo head; an
+    unforced run is not provenance-gated."""
+
+    def test_forced_review_refuses_fork_head(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            proc, outputs = _run_prctx(tmp, _pr("attacker/enclave"), "true")
+            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+            self.assertIn("never runs on a fork head", proc.stdout)
+            self.assertNotIn("head_sha", outputs)
+
+    def test_forced_review_refuses_deleted_fork(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            proc, _ = _run_prctx(tmp, _pr(None), "true")
+            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+
+    def test_forced_review_accepts_same_repo_head(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            proc, outputs = _run_prctx(
+                tmp, _pr("shippopotamuslabs/enclave"), "true")
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("head_sha=abc123", outputs)
+
+    def test_unforced_run_is_not_provenance_gated(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            proc, outputs = _run_prctx(tmp, _pr("attacker/enclave"), "")
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("head_sha=abc123", outputs)
 
 
 if __name__ == "__main__":

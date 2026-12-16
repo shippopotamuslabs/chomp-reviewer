@@ -14,36 +14,112 @@ name: Chomp Review
 #     contents: read
 #     pull-requests: read
 #   jobs:
+#     # The guard job runs only on issue_comment events and holds no
+#     # secrets. It decides whether the comment is a fresh-review command
+#     # the review job may act on: on an open PR, from a trusted human
+#     # (never a bot) whose association is owner, member, or
+#     # collaborator, starting with the @chomp command, and with a PR
+#     # head that is a branch of this repo, never a fork. Anything else
+#     # is a quiet no: the review job simply does not run for it.
+#     chomp-guard:
+#       if: github.event_name == 'issue_comment'
+#       runs-on: ubuntu-latest
+#       outputs:
+#         fresh: ${{ steps.check.outputs.fresh }}
+#       steps:
+#         - name: Validate the @chomp mention
+#           id: check
+#           env:
+#             GH_TOKEN: ${{ github.token }}
+#             COMMENT_BODY: ${{ github.event.comment.body }}
+#             COMMENTER_TYPE: ${{ github.event.comment.user.type }}
+#             AUTHOR_ASSOCIATION: ${{ github.event.comment.author_association }}
+#             ISSUE_NUMBER: ${{ github.event.issue.number }}
+#             IS_PR: ${{ github.event.issue.pull_request != null }}
+#             REPO: ${{ github.repository }}
+#           run: |
+#             python3 - <<'PY'
+#             import json, os, re, subprocess, sys
+#
+#             def deny(reason):
+#                 print("Not a fresh-review command: %s" % reason)
+#                 with open(os.environ["GITHUB_OUTPUT"], "a") as fh:
+#                     fh.write("fresh=false\n")
+#                 sys.exit(0)
+#
+#             if os.environ.get("IS_PR") != "true":
+#                 deny("the comment is not on a pull request")
+#             if os.environ.get("COMMENTER_TYPE") == "Bot":
+#                 deny("bot commenters cannot trigger a review")
+#             if os.environ.get("AUTHOR_ASSOCIATION") not in (
+#                     "OWNER", "MEMBER", "COLLABORATOR"):
+#                 deny("author association %s is not trusted"
+#                      % os.environ.get("AUTHOR_ASSOCIATION"))
+#             body = (os.environ.get("COMMENT_BODY") or "").strip()
+#             if not re.match(r"@chomp\b", body):
+#                 deny("the comment does not start with the @chomp command")
+#             repo = os.environ["REPO"]
+#             try:
+#                 out = subprocess.run(
+#                     ["gh", "api", "repos/%s/pulls/%s"
+#                      % (repo, os.environ["ISSUE_NUMBER"])],
+#                     capture_output=True, text=True, check=True).stdout
+#                 pr = json.loads(out)
+#             except Exception as exc:
+#                 deny("the pull request could not be resolved (%s)" % exc)
+#             if pr.get("state") != "open":
+#                 deny("the pull request is not open")
+#             head_repo = ((pr.get("head") or {}).get("repo")
+#                          or {}).get("full_name")
+#             if head_repo != repo:
+#                 deny("the PR head lives in %s, not %s; a fresh review "
+#                      "never runs on a fork head" % (head_repo, repo))
+#             print("Fresh review approved for this @chomp mention")
+#             with open(os.environ["GITHUB_OUTPUT"], "a") as fh:
+#                 fh.write("fresh=true\n")
+#             PY
+#
+#     # One caller job for both triggers, so the pin below is the only
+#     # one: pull_request events review (and later pushes verify) as
+#     # always; issue_comment events run only when the guard approved
+#     # the mention, and then as a forced fresh review of that PR. The
+#     # reusable workflow serializes runs per PR itself (its concurrency
+#     # group keys on pr_number for comment runs), so repeated mentions
+#     # queue behind the in-flight review instead of racing it. The
+#     # reusable workflow also re-checks the head's provenance on a
+#     # forced review, so no caller shape can aim one at a fork.
 #     chomp-review:
-#       if: github.event_name == 'pull_request'
-#       uses: shippopotamuslabs/chomp-reviewer/.github/workflows/chomp-review.yml@<tag>
-#       with:
-#         chomp_app_id: <your Chomp app ID>   # default: 5455197
-#       secrets:
-#         OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
-#         CHOMP_APP_PRIVATE_KEY: ${{ secrets.CHOMP_APP_PRIVATE_KEY }}
-#     chomp-fresh-review:
-#       if: github.event_name == 'issue_comment' && github.event.issue.pull_request && github.event.issue.state == 'open' && contains(github.event.comment.body, '@chomp') && contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.comment.author_association)
-#       uses: shippopotamuslabs/chomp-reviewer/.github/workflows/chomp-review.yml@<tag>
+#       needs: chomp-guard
+#       if: >-
+#         always() &&
+#         (github.event_name == 'pull_request' ||
+#         needs.chomp-guard.outputs.fresh == 'true')
+#       uses: shippopotamuslabs/chomp-reviewer/.github/workflows/chomp-review.yml@<sha> # vX.Y.Z
 #       with:
 #         chomp_agent: "on"
-#         force_review: "true"
+#         force_review: ${{ github.event_name == 'issue_comment' && 'true' || '' }}
 #         pr_number: ${{ github.event.issue.number }}
 #       secrets:
 #         OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
 #         CHOMP_APP_PRIVATE_KEY: ${{ secrets.CHOMP_APP_PRIVATE_KEY }}
 #
-# The chomp-fresh-review job (CHOMP-106) is the @chomp mention path:
-# an owner, member, or collaborator commenting "@chomp" on an open PR
-# requests a fresh full review on the current head. Two inputs drive
-# it: force_review ("true" makes the run review instead of verify,
+# The review job's comment path (CHOMP-106) is the @chomp mention:
+# an owner, member, or collaborator whose comment on an open PR
+# starts with "@chomp" requests a fresh full review on the current
+# head. The guard job vets the mention before any secret moves -
+# trusted human sender, anchored command, open PR whose head is a
+# branch of the caller's repo - and the reusable workflow re-checks
+# the head's provenance on a forced review, so a fresh review never
+# runs on a fork head. Two inputs drive the comment path:
+# force_review ("true" makes the run review instead of verify,
 # superseding the existing consolidated review in place) and
-# pr_number (the PR to review — an issue_comment event carries no
+# pr_number (the PR to review - an issue_comment event carries no
 # pull_request payload, so the run resolves the PR from the API and
-# refuses a closed or merged one). Before the fresh review posts, the
-# previous review's open findings are verified against the new head;
-# any still open are carried over into the new rollup and stay in
-# their original threads — old findings are never silently dropped.
+# refuses a closed or merged one). Before the fresh review posts,
+# the previous review's open findings are verified against the new
+# head; any still open are carried over into the new rollup and stay
+# in their original threads - old findings are never silently
+# dropped.
 #
 # Pass the two secrets explicitly, never `secrets: inherit` - inherit
 # hands this workflow every secret the caller repo holds.
@@ -251,6 +327,7 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}
           PR_NUMBER_INPUT: ${{ inputs.pr_number }}
+          FORCE_REVIEW: ${{ inputs.force_review }}
         run: |
           python3 - <<'PY'
           import json, os, sys
@@ -275,6 +352,25 @@ jobs:
               sys.exit(1)
           head = pr.get("head") or {}
           base = pr.get("base") or {}
+          if os.environ.get("FORCE_REVIEW") == "true":
+              # A forced (fresh) review runs with the caller repo's
+              # secrets over the PR head's content. That is only safe
+              # when the head is a branch of this repo: a maintainer's
+              # @chomp on a fork PR must never aim the secret-bearing
+              # review at untrusted content. Callers gate this too
+              # (the chomp-guard job); this is the same check at the
+              # last step that resolves the head, so no caller shape
+              # can bypass it. Fail closed: a deleted fork reports no
+              # head repo and is refused as well.
+              head_repo = (head.get("repo") or {}).get("full_name") or ""
+              base_repo = (base.get("repo") or {}).get("full_name") or ""
+              if not head_repo or head_repo != base_repo:
+                  print("::error::Refusing a fresh review of PR #%s: "
+                        "its head lives in %s, not %s. A forced review "
+                        "never runs on a fork head."
+                        % (pr.get("number"), head_repo or "<deleted fork>",
+                           base_repo))
+                  sys.exit(1)
           outputs = [
               ("number", pr.get("number")),
               ("head_sha", head.get("sha") or ""),
