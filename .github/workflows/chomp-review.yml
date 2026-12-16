@@ -8,17 +8,42 @@ name: Chomp Review
 #   on:
 #     pull_request:
 #       types: [opened, synchronize, reopened]
+#     issue_comment:
+#       types: [created]
 #   permissions:
 #     contents: read
 #     pull-requests: read
 #   jobs:
 #     chomp-review:
+#       if: github.event_name == 'pull_request'
 #       uses: shippopotamuslabs/chomp-reviewer/.github/workflows/chomp-review.yml@<tag>
 #       with:
 #         chomp_app_id: <your Chomp app ID>   # default: 5455197
 #       secrets:
 #         OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
 #         CHOMP_APP_PRIVATE_KEY: ${{ secrets.CHOMP_APP_PRIVATE_KEY }}
+#     chomp-fresh-review:
+#       if: github.event_name == 'issue_comment' && github.event.issue.pull_request && github.event.issue.state == 'open' && contains(github.event.comment.body, '@chomp') && contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.comment.author_association)
+#       uses: shippopotamuslabs/chomp-reviewer/.github/workflows/chomp-review.yml@<tag>
+#       with:
+#         chomp_agent: "on"
+#         force_review: "true"
+#         pr_number: ${{ github.event.issue.number }}
+#       secrets:
+#         OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+#         CHOMP_APP_PRIVATE_KEY: ${{ secrets.CHOMP_APP_PRIVATE_KEY }}
+#
+# The chomp-fresh-review job (CHOMP-106) is the @chomp mention path:
+# an owner, member, or collaborator commenting "@chomp" on an open PR
+# requests a fresh full review on the current head. Two inputs drive
+# it: force_review ("true" makes the run review instead of verify,
+# superseding the existing consolidated review in place) and
+# pr_number (the PR to review — an issue_comment event carries no
+# pull_request payload, so the run resolves the PR from the API and
+# refuses a closed or merged one). Before the fresh review posts, the
+# previous review's open findings are verified against the new head;
+# any still open are carried over into the new rollup and stay in
+# their original threads — old findings are never silently dropped.
 #
 # Pass the two secrets explicitly, never `secrets: inherit` - inherit
 # hands this workflow every secret the caller repo holds.
@@ -107,6 +132,14 @@ on:
         description: 'Legacy alias of chomp_agent'
         type: string
         default: "off"
+      force_review:
+        description: 'Fresh full review even when a consolidated review already exists ("true"; CHOMP-106 @chomp mention path)'
+        type: string
+        default: ""
+      pr_number:
+        description: "Pull request number to review when the triggering event carries no pull_request payload (issue_comment @chomp mentions); empty = the event's PR"
+        type: string
+        default: ""
     secrets:
       OPENROUTER_API_KEY:
         required: true
@@ -126,7 +159,7 @@ jobs:
     # mid-post, and queue every push so each still gets its verify pass
     # in FIFO order instead of the default single-pending replacement.
     concurrency:
-      group: chomp-review-${{ github.repository }}-${{ github.event.pull_request.number }}
+      group: chomp-review-${{ github.repository }}-${{ inputs.pr_number || github.event.pull_request.number }}
       cancel-in-progress: false
       queue: max
     steps:
@@ -197,12 +230,6 @@ jobs:
             ${{ github.event.repository.name }}
             chomp-reviewer
 
-      - name: Check out the pull request head
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event.pull_request.head.sha }}
-          path: repo
-
       - name: Check out Chomp scripts
         uses: actions/checkout@v4
         with:
@@ -210,6 +237,68 @@ jobs:
           ref: ${{ steps.cfg.outputs.ref }}
           path: forge
           token: ${{ steps.app-token.outputs.token }}
+
+      - name: Resolve PR context
+        # CHOMP-106: every later step reads PR fields from this step's
+        # outputs, never from the triggering event's payload — an
+        # issue_comment trigger (the @chomp mention job) carries no
+        # pull_request payload. When the pr_number input is set, the
+        # PR is fetched from the API instead; either way a fresh
+        # review must not run on a closed or merged PR, so a non-open
+        # PR fails the run here.
+        id: prctx
+        working-directory: forge
+        env:
+          GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}
+          PR_NUMBER_INPUT: ${{ inputs.pr_number }}
+        run: |
+          python3 - <<'PY'
+          import json, os, sys
+          sys.path.insert(0, ".forge")
+          with open(os.environ["GITHUB_EVENT_PATH"]) as fh:
+              event = json.load(fh)
+          pr = event.get("pull_request") or {}
+          number_input = os.environ.get("PR_NUMBER_INPUT", "").strip()
+          if number_input:
+              import github_backend as gh
+              api, repo, token = gh.gh_env()
+              pr = gh.get_pull_request(api, repo, number_input, token)
+          if not pr:
+              print("::error::No pull request context: the event carries "
+                    "no pull_request payload and no pr_number input "
+                    "was given.")
+              sys.exit(1)
+          if pr.get("state") != "open":
+              print("::error::Pull request #%s is %s, not open; a fresh "
+                    "review only runs on an open PR."
+                    % (pr.get("number"), pr.get("state")))
+              sys.exit(1)
+          head = pr.get("head") or {}
+          base = pr.get("base") or {}
+          outputs = [
+              ("number", pr.get("number")),
+              ("head_sha", head.get("sha") or ""),
+              ("head_ref", head.get("ref") or ""),
+              ("base_ref", base.get("ref") or ""),
+              ("base_sha", base.get("sha") or ""),
+              ("title", pr.get("title") or ""),
+              ("body", pr.get("body") or ""),
+          ]
+          with open(os.environ["GITHUB_OUTPUT"], "a") as fh:
+              for key, value in outputs:
+                  value = str(value)
+                  if "\n" in value:
+                      fh.write("%s<<CHOMP_EOF\n%s\nCHOMP_EOF\n" % (key, value))
+                  else:
+                      fh.write("%s=%s\n" % (key, value))
+          print("Resolved PR #%s at %s" % (pr.get("number"), head.get("sha")))
+          PY
+
+      - name: Check out the pull request head
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.prctx.outputs.head_sha }}
+          path: repo
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -220,7 +309,7 @@ jobs:
         working-directory: forge
         env:
           GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_NUMBER: ${{ steps.prctx.outputs.number }}
         run: |
           python3 .forge/fetch_diff_github.py "$GITHUB_API_URL" "$GITHUB_REPOSITORY" \
             "$PR_NUMBER" "$GITHUB_TOKEN" --output mr.diff
@@ -236,7 +325,7 @@ jobs:
         working-directory: forge
         env:
           GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}
-          BASE_REF: ${{ github.event.pull_request.base.sha }}
+          BASE_REF: ${{ steps.prctx.outputs.base_sha }}
         run: |
           python3 .forge/chompignore.py --diff mr.diff --base-ref "$BASE_REF"
 
@@ -246,10 +335,10 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}
           LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
-          TICKET_BRANCH: ${{ github.event.pull_request.head.ref }}
-          TICKET_TITLE: ${{ github.event.pull_request.title }}
-          TICKET_BODY: ${{ github.event.pull_request.body }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
+          TICKET_BRANCH: ${{ steps.prctx.outputs.head_ref }}
+          TICKET_TITLE: ${{ steps.prctx.outputs.title }}
+          TICKET_BODY: ${{ steps.prctx.outputs.body }}
+          PR_NUMBER: ${{ steps.prctx.outputs.number }}
         run: |
           python3 .forge/ticket.py --branch "$TICKET_BRANCH" --title "$TICKET_TITLE" \
             --body "$TICKET_BODY" --pr "$PR_NUMBER" \
@@ -262,7 +351,8 @@ jobs:
         working-directory: forge
         env:
           GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_NUMBER: ${{ steps.prctx.outputs.number }}
+          FORCE_REVIEW: ${{ inputs.force_review }}
         run: |
           python3 - <<'PY'
           import os, sys
@@ -273,9 +363,15 @@ jobs:
               api, repo, os.environ["PR_NUMBER"], token,
               "chomp:consolidated-review") or gh.find_marker_comment(
               api, repo, os.environ["PR_NUMBER"], token, "forge:consolidated-review")
+          force = os.environ.get("FORCE_REVIEW") == "true"
+          review_needed = "yes" if (not found or force) else "no"
+          fresh = "yes" if (found and force) else "no"
           with open(os.environ["GITHUB_OUTPUT"], "a") as fh:
               fh.write("exists=%s\n" % ("yes" if found else "no"))
+              fh.write("review_needed=%s\n" % review_needed)
+              fh.write("fresh=%s\n" % fresh)
           print("Existing consolidated review:", "yes" if found else "no")
+          print("Review needed:", review_needed, "| fresh supersede:", fresh)
           PY
 
       - name: Enforce the PR size limit
@@ -285,28 +381,35 @@ jobs:
         # mr.diff before any producer runs, posts the size verdict
         # as the consolidated review, and fails the job. Verify-mode
         # runs (a consolidated review already exists) skip the gate:
-        # re-pushes still get their verify pass.
-        if: steps.marker.outputs.exists != 'yes'
+        # re-pushes still get their verify pass. Fresh-review runs
+        # (CHOMP-106) are new reviews, so the gate applies — with
+        # --supersede, so the verdict replaces the old rollup instead
+        # of posting a second marker comment.
+        if: steps.marker.outputs.review_needed == 'yes'
         working-directory: forge
         env:
           GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_NUMBER: ${{ steps.prctx.outputs.number }}
+          HEAD_SHA: ${{ steps.prctx.outputs.head_sha }}
           MAX_DIFF_LINES: ${{ inputs.max_diff_lines }}
         run: |
+          SUPERSEDE=""
+          if [ "${{ steps.marker.outputs.fresh }}" = "yes" ]; then
+            SUPERSEDE="--supersede"
+          fi
           python3 .forge/size_gate.py --diff mr.diff \
             --max-lines "$MAX_DIFF_LINES" \
-            --iid "$PR_NUMBER" --sha "$HEAD_SHA"
+            --iid "$PR_NUMBER" --sha "$HEAD_SHA" $SUPERSEDE
 
       - name: Fetch base branch for the contract channel
         # Forge 2.0 only (flag on or shadow): the contract lens resolves
         # the entry file from the base branch via `git show` in repo/,
         # so the base ref must resolve there. Targeted depth-1 fetch
         # (D8): no full unshallow, no history beyond the base tip.
-        if: steps.marker.outputs.exists != 'yes' && steps.cfg.outputs.agent != 'off'
+        if: steps.marker.outputs.review_needed == 'yes' && steps.cfg.outputs.agent != 'off'
         working-directory: repo
         env:
-          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          BASE_REF: ${{ steps.prctx.outputs.base_ref }}
         run: |
           git fetch --no-tags --depth 1 origin "+refs/heads/$BASE_REF:refs/heads/$BASE_REF"
           git rev-parse --verify "$BASE_REF^{commit}" --quiet || {
@@ -315,20 +418,20 @@ jobs:
           }
 
       - name: Install Rust toolchain
-        if: steps.marker.outputs.exists != 'yes' && steps.cfg.outputs.agent != 'off'
+        if: steps.marker.outputs.review_needed == 'yes' && steps.cfg.outputs.agent != 'off'
         uses: dtolnay/rust-toolchain@stable
 
       - name: Restore chomp build cache
         # Keyed on the agent workspace lockfile (which pins the agent_core
         # revision) plus the workspace sources: cold on a fresh pin, a
         # cache restore at steady state.
-        if: steps.marker.outputs.exists != 'yes' && steps.cfg.outputs.agent != 'off'
+        if: steps.marker.outputs.review_needed == 'yes' && steps.cfg.outputs.agent != 'off'
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: "forge/agent -> target"
 
       - name: Build chomp (release)
-        if: steps.marker.outputs.exists != 'yes' && steps.cfg.outputs.agent != 'off'
+        if: steps.marker.outputs.review_needed == 'yes' && steps.cfg.outputs.agent != 'off'
         working-directory: forge/agent
         run: cargo build --release
 
@@ -336,7 +439,7 @@ jobs:
         # An orchestration failure here fails the job visibly (proposal
         # principle 7) — except in shadow mode, where the 1.x review
         # below must post regardless of what 2.0 does.
-        if: steps.marker.outputs.exists != 'yes' && steps.cfg.outputs.agent != 'off'
+        if: steps.marker.outputs.review_needed == 'yes' && steps.cfg.outputs.agent != 'off'
         continue-on-error: ${{ steps.cfg.outputs.agent == 'shadow' }}
         working-directory: forge
         env:
@@ -347,8 +450,8 @@ jobs:
           # follow-up runs inside chomp (FRG-23 adapter).
           GITHUB__USER_TOKEN: ${{ steps.app-token.outputs.token }}
           FORGE_PR_AGENT_PYTHON: /tmp/pr-agent-venv/bin/python
-          PR_URL: https://github.com/${{ github.repository }}/pull/${{ github.event.pull_request.number }}
-          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          PR_URL: https://github.com/${{ github.repository }}/pull/${{ steps.prctx.outputs.number }}
+          BASE_REF: ${{ steps.prctx.outputs.base_ref }}
         run: |
           python3 -m venv /tmp/pr-agent-venv
           /tmp/pr-agent-venv/bin/pip install -q "pr-agent[github]==${{ inputs.pr_agent_version }}"
@@ -363,7 +466,7 @@ jobs:
             --out-pr-agent chomp-pr-agent.md
 
       - name: PR-Agent producer (silent, plain-diff)
-        if: steps.marker.outputs.exists != 'yes' && (steps.cfg.outputs.agent == 'off' || steps.cfg.outputs.agent == 'shadow')
+        if: steps.marker.outputs.review_needed == 'yes' && (steps.cfg.outputs.agent == 'off' || steps.cfg.outputs.agent == 'shadow')
         working-directory: repo
         env:
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
@@ -426,7 +529,7 @@ jobs:
           fi
 
       - name: Thermos correctness lens
-        if: steps.marker.outputs.exists != 'yes' && (steps.cfg.outputs.agent == 'off' || steps.cfg.outputs.agent == 'shadow')
+        if: steps.marker.outputs.review_needed == 'yes' && (steps.cfg.outputs.agent == 'off' || steps.cfg.outputs.agent == 'shadow')
         working-directory: forge
         env:
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
@@ -441,7 +544,7 @@ jobs:
           fi
 
       - name: Thermos structure lens
-        if: steps.marker.outputs.exists != 'yes' && (steps.cfg.outputs.agent == 'off' || steps.cfg.outputs.agent == 'shadow')
+        if: steps.marker.outputs.review_needed == 'yes' && (steps.cfg.outputs.agent == 'off' || steps.cfg.outputs.agent == 'shadow')
         working-directory: forge
         env:
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
@@ -462,7 +565,8 @@ jobs:
         working-directory: forge
         env:
           GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_NUMBER: ${{ steps.prctx.outputs.number }}
+          FORCE_REVIEW: ${{ inputs.force_review }}
         run: |
           python3 - <<'PY'
           import os, sys
@@ -473,9 +577,15 @@ jobs:
               api, repo, os.environ["PR_NUMBER"], token,
               "chomp:consolidated-review") or gh.find_marker_comment(
               api, repo, os.environ["PR_NUMBER"], token, "forge:consolidated-review")
+          force = os.environ.get("FORCE_REVIEW") == "true"
+          review_needed = "yes" if (not found or force) else "no"
+          fresh = "yes" if (found and force) else "no"
           with open(os.environ["GITHUB_OUTPUT"], "a") as fh:
               fh.write("exists=%s\n" % ("yes" if found else "no"))
+              fh.write("review_needed=%s\n" % review_needed)
+              fh.write("fresh=%s\n" % fresh)
           print("Existing consolidated review:", "yes" if found else "no")
+          print("Review needed:", review_needed, "| fresh supersede:", fresh)
           PY
 
       - name: Master — post the consolidated review (verify on re-push)
@@ -486,10 +596,35 @@ jobs:
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
           FORGE_MODEL: ${{ steps.cfg.outputs.model }}
           CHOMP_REASONING_EFFORT: ${{ steps.cfg.outputs.reasoning_effort }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_NUMBER: ${{ steps.prctx.outputs.number }}
+          HEAD_SHA: ${{ steps.prctx.outputs.head_sha }}
+          FRESH: ${{ steps.marker_recheck.outputs.fresh }}
+          EXISTS: ${{ steps.marker_recheck.outputs.exists }}
         run: |
-          if [ "${{ steps.marker_recheck.outputs.exists }}" = "yes" ]; then
+          if [ "$FRESH" = "yes" ]; then
+            echo "Fresh review requested: verifying the previous review's open findings against this head first (carry-over)."
+            python3 .forge/verify.py --iid "$PR_NUMBER" --sha "$HEAD_SHA" \
+              --diff mr.diff \
+              || echo "::warning::Carry-over verification failed; unposted verdicts leave the previous review's threads open."
+            python3 .forge/carryover.py --iid "$PR_NUMBER" --out carried-over.json
+            if [ "${{ steps.cfg.outputs.agent }}" = "on" ]; then
+              echo "Forge 2.0 path: posting chomp's final findings as a fresh review."
+              python3 .forge/master.py --iid "$PR_NUMBER" --sha "$HEAD_SHA" \
+                --final-findings chomp-findings.json \
+                --decisions chomp-decisions.json --diff mr.diff \
+                --ticket ticket.md \
+                --supersede --carried-over carried-over.json
+            else
+              echo "Posting a fresh full review superseding the previous one."
+              python3 .forge/master.py --iid "$PR_NUMBER" --sha "$HEAD_SHA" \
+                --pr-agent pr-agent-findings.md \
+                --thermos-a thermos-correctness.json \
+                --thermos-b thermos-structure.json \
+                --diff mr.diff \
+                --ticket ticket.md \
+                --supersede --carried-over carried-over.json
+            fi
+          elif [ "$EXISTS" = "yes" ]; then
             echo "Consolidated review already exists; running verification."
             python3 .forge/verify.py --iid "$PR_NUMBER" --sha "$HEAD_SHA" \
               --diff mr.diff

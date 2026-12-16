@@ -87,10 +87,15 @@ Add a caller workflow to the project's `.github/workflows/`:
 ```yaml
 # .github/workflows/chomp.yml
 name: Chomp Review
-on: [pull_request]
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+  issue_comment:
+    types: [created]
 
 jobs:
   chomp-review:
+    if: github.event_name == 'pull_request'
     uses: shippopotamuslabs/chomp-reviewer/.github/workflows/chomp-review.yml@v2.1.0
     with:
       chomp_ref: v2.1.0   # the release this repo runs
@@ -100,7 +105,20 @@ jobs:
     secrets:
       OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
       FORGE_APP_PRIVATE_KEY: ${{ secrets.FORGE_APP_PRIVATE_KEY }}
+
+  chomp-fresh-review:
+    if: github.event_name == 'issue_comment' && github.event.issue.pull_request && github.event.issue.state == 'open' && contains(github.event.comment.body, '@chomp') && contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.comment.author_association)
+    uses: shippopotamuslabs/chomp-reviewer/.github/workflows/chomp-review.yml@v2.1.0
+    with:
+      chomp_agent: "on"
+      force_review: "true"
+      pr_number: ${{ github.event.issue.number }}
+    secrets:
+      OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+      FORGE_APP_PRIVATE_KEY: ${{ secrets.FORGE_APP_PRIVATE_KEY }}
 ```
+
+The second job is the `@chomp` mention path: an owner, member, or collaborator commenting `@chomp` on an open pull request requests a fresh full review on the current head. The run first verifies the previous review's open findings against that head, then posts the fresh review in place of the old rollup, with any findings still open listed as carried over — they stay in their original threads and keep gating until addressed. A mention on a closed or merged pull request fails the run instead of reviewing.
 
 Pass exactly these two secrets, by name. Never use `secrets: inherit`: it hands the workflow every secret the repo holds, and Chomp needs two.
 
@@ -260,6 +278,7 @@ The full flow runs in GitHub Actions. Master and verify read pull request state,
 | `.github/workflows/forge-review.yml` | The reusable workflow consuming repos call |
 | `.forge/thermos.py` | Runs one Thermos lens against a diff, writes findings JSON |
 | `.forge/master.py` | Dedups the three producer outputs, posts the review |
+| `.forge/carryover.py` | Collects the previous review's still-open findings for a fresh (`@chomp`) review's rollup |
 | `.forge/verify.py` | Verdicts open threads on later pushes, resolves fixed ones |
 | `.forge/openrouter_client.py` | Shared OpenRouter client and model selection |
 | `.forge/prompts/` | The prompt files: `thermos-correctness.md`, `thermos-structure.md`, `master-dedup.md` |
