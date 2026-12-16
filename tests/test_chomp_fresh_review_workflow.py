@@ -237,7 +237,9 @@ class CallerSnippetTest(unittest.TestCase):
         self.assertIn(
             "group: chomp-review-${{ github.event.pull_request.number "
             "|| github.event.issue.number }}", text)
-        self.assertIn("cancel-in-progress: false", text)
+        self.assertIn(
+            "cancel-in-progress: ${{ github.event_name == "
+            "'issue_comment' }}", text)
         self.assertIn("pr_number: ${{ github.event.issue.number }}", text)
 
     def test_readme_caller_snippet(self):
