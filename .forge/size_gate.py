@@ -19,6 +19,9 @@ proceeds exactly as before.
 
 Verify-mode runs never reach this script: the workflow step is gated
 on no consolidated review existing yet, so re-pushes still verify.
+Fresh-review runs (CHOMP-106) do reach it: they pass --supersede, and
+the verdict then updates the existing consolidated review in place
+instead of posting a second marker comment.
 
 Usage:
     python3 .forge/size_gate.py --diff mr.diff --max-lines 2000 \
@@ -40,6 +43,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import github_backend
+import master
 
 # The consolidated-review marker (master.CONSOLIDATED_MARKER). The
 # verdict IS the PR's consolidated review: it carries the marker so
@@ -119,6 +123,10 @@ def main(argv=None):
                         help="Review limit in changed lines (additions + deletions)")
     parser.add_argument("--iid", required=True, help="Pull request number")
     parser.add_argument("--sha", required=True, help="Pull request head SHA")
+    parser.add_argument("--supersede", action="store_true",
+                        help="Fresh review (CHOMP-106): update the existing "
+                             "consolidated review in place instead of "
+                             "posting a second marker comment")
     args = parser.parse_args(argv)
 
     if args.max_lines <= 0:
@@ -134,10 +142,23 @@ def main(argv=None):
 
     def post_fn(body):
         api_url, repo, token = github_backend.gh_env()
-        comment = github_backend.post_issue_comment(
-            api_url, repo, args.iid, token, body)
-        print(f"Size verdict posted: comment {comment.get('id')}",
-              file=sys.stderr)
+        existing = None
+        if args.supersede:
+            for marker in master.CONSOLIDATED_MARKERS:
+                existing = github_backend.find_marker_comment(
+                    api_url, repo, args.iid, token, marker)
+                if existing is not None:
+                    break
+        if existing is not None:
+            github_backend.update_issue_comment(
+                api_url, repo, existing.get("id"), token, body)
+            print(f"Size verdict updated existing review: comment "
+                  f"{existing.get('id')}", file=sys.stderr)
+        else:
+            comment = github_backend.post_issue_comment(
+                api_url, repo, args.iid, token, body)
+            print(f"Size verdict posted: comment {comment.get('id')}",
+                  file=sys.stderr)
         summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
         if summary_path:
             with open(summary_path, "a", encoding="utf-8") as fh:

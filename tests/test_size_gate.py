@@ -165,5 +165,75 @@ class MainTest(unittest.TestCase):
         self.assertEqual(rc, 2)
 
 
+class SupersedeMainTest(unittest.TestCase):
+    """CHOMP-106: on a fresh review the size verdict replaces the
+    existing consolidated review instead of posting a second marker
+    comment. Default behavior (no --supersede) is unchanged."""
+
+    def _write_diff(self, text):
+        fh = tempfile.NamedTemporaryFile(
+            "w", suffix=".diff", delete=False, encoding="utf-8")
+        with fh:
+            fh.write(text)
+        self.addCleanup(os.unlink, fh.name)
+        return fh.name
+
+    def test_supersede_updates_existing_marker_comment(self):
+        diff_path = self._write_diff(_diff_with_additions(5))
+        with mock.patch.object(
+                size_gate.github_backend, "find_marker_comment",
+                return_value={"id": 42}) as find, \
+             mock.patch.object(
+                size_gate.github_backend, "update_issue_comment",
+                return_value={"id": 42}) as update, \
+             mock.patch.object(
+                size_gate.github_backend, "post_issue_comment") as post:
+            rc = size_gate.main([
+                "--diff", diff_path, "--max-lines", "3",
+                "--iid", "96", "--sha", "deadbeef", "--supersede"])
+        self.assertEqual(rc, 1)
+        self.assertTrue(find.called)
+        post.assert_not_called()
+        self.assertEqual(update.call_count, 1)
+        api_url, repo, comment_id, token, body = update.call_args[0]
+        self.assertEqual(comment_id, 42)
+        self.assertIn("Too big. Break it up.", body)
+
+    def test_supersede_without_existing_comment_posts_new(self):
+        diff_path = self._write_diff(_diff_with_additions(5))
+        with mock.patch.object(
+                size_gate.github_backend, "find_marker_comment",
+                return_value=None), \
+             mock.patch.object(
+                size_gate.github_backend, "update_issue_comment") as update, \
+             mock.patch.object(
+                size_gate.github_backend, "post_issue_comment",
+                return_value={"id": 43}) as post:
+            rc = size_gate.main([
+                "--diff", diff_path, "--max-lines", "3",
+                "--iid", "96", "--sha", "deadbeef", "--supersede"])
+        self.assertEqual(rc, 1)
+        update.assert_not_called()
+        self.assertEqual(post.call_count, 1)
+
+    def test_default_never_looks_for_existing_comment(self):
+        diff_path = self._write_diff(_diff_with_additions(5))
+        with mock.patch.object(
+                size_gate.github_backend, "find_marker_comment",
+                return_value={"id": 42}) as find, \
+             mock.patch.object(
+                size_gate.github_backend, "update_issue_comment") as update, \
+             mock.patch.object(
+                size_gate.github_backend, "post_issue_comment",
+                return_value={"id": 44}) as post:
+            rc = size_gate.main([
+                "--diff", diff_path, "--max-lines", "3",
+                "--iid", "96", "--sha", "deadbeef"])
+        self.assertEqual(rc, 1)
+        find.assert_not_called()
+        update.assert_not_called()
+        self.assertEqual(post.call_count, 1)
+
+
 if __name__ == "__main__":
     unittest.main()

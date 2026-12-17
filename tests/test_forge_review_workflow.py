@@ -116,7 +116,7 @@ class ForgeReviewWorkflowTest(unittest.TestCase):
         conc = re.search(
             r"(?m)^    concurrency:\n"
             r"^      group: chomp-review-\$\{\{ github\.repository \}\}"
-            r"-\$\{\{ github\.event\.pull_request\.number \}\}\n"
+            r"-\$\{\{ inputs\.pr_number \|\| github\.event\.pull_request\.number \}\}\n"
             r"^      cancel-in-progress: false\n"
             r"^      queue: max\n",
             job_head,
@@ -160,7 +160,7 @@ class ForgeReviewWorkflowTest(unittest.TestCase):
         ):
             body = steps[name]
             self.assertIn(
-                "steps.marker.outputs.exists != 'yes'", body, name)
+                "steps.marker.outputs.review_needed == 'yes'", body, name)
             self.assertIn("steps.cfg.outputs.agent != 'off'", body, name)
         for name in (
             "PR-Agent producer (silent, plain-diff)",
@@ -253,7 +253,7 @@ class ForgeReviewWorkflowTest(unittest.TestCase):
         for n, b in steps:
             if n.startswith(("PR-Agent producer", "Thermos correctness",
                              "Thermos structure")):
-                self.assertIn("steps.marker.outputs.exists", b,
+                self.assertIn("steps.marker.outputs.review_needed", b,
                               "%s must still gate on the first marker check"
                               % n)
 
@@ -352,12 +352,12 @@ class SizeGateWorkflowTest(unittest.TestCase):
         gates = [b for n, b in steps if n == "Enforce the PR size limit"]
         self.assertEqual(len(gates), 1, "expected exactly one size gate step")
         body = gates[0]
-        self.assertIn("steps.marker.outputs.exists != 'yes'", body)
+        self.assertIn("steps.marker.outputs.review_needed == 'yes'", body)
         self.assertIn("python3 .forge/size_gate.py", body)
         self.assertIn('--max-lines "$MAX_DIFF_LINES"', body)
         self.assertIn("MAX_DIFF_LINES: ${{ inputs.max_diff_lines }}", body)
-        self.assertIn('PR_NUMBER: ${{ github.event.pull_request.number }}', body)
-        self.assertIn('HEAD_SHA: ${{ github.event.pull_request.head.sha }}', body)
+        self.assertIn('PR_NUMBER: ${{ steps.prctx.outputs.number }}', body)
+        self.assertIn('HEAD_SHA: ${{ steps.prctx.outputs.head_sha }}', body)
 
     def test_size_gate_runs_after_marker_check_before_producers(self):
         names = [n for n, _ in _steps(_read(WORKFLOW))]
@@ -392,7 +392,7 @@ class ChompignoreWorkflowTest(unittest.TestCase):
         self.assertIn("python3 .forge/chompignore.py", body)
         self.assertIn('--base-ref "$BASE_REF"', body)
         self.assertIn(
-            "BASE_REF: ${{ github.event.pull_request.base.sha }}", body)
+            "BASE_REF: ${{ steps.prctx.outputs.base_sha }}", body)
         self.assertIn(
             "GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}", body)
         self.assertNotIn("pull_request.head.sha", body)

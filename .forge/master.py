@@ -484,9 +484,15 @@ def synthesis_outputs(decision_log):
 
 
 def post_review_gitlab(api_url, project_id, iid, token, sha, summary, findings, diff,
-                       tickets=None, conformance=None, ticket_details=None):
+                       tickets=None, conformance=None, ticket_details=None,
+                       supersede=False, carried_over=None):
     """Post the consolidated review to GitLab: rollup note + inline
-    discussions. Returns (recorded, failed)."""
+    discussions. Returns (recorded, failed).
+
+    With supersede=True (CHOMP-106 fresh review), an existing rollup
+    note is updated in place with the new rollup body instead of
+    raising DuplicateReviewPost; inline findings post normally.
+    """
     # Get project path for blob links
     project = gitlab_request("GET", f"{api_url}/projects/{project_id}", token)
     project_path = project.get("path_with_namespace", "browntown.development-group/stratum")
@@ -501,23 +507,35 @@ def post_review_gitlab(api_url, project_id, iid, token, sha, summary, findings, 
     # Post rollup first
     rollup_body = build_rollup(sha, summary, findings, project_path,
                                tickets=tickets, conformance=conformance,
-                               ticket_details=ticket_details)
+                               ticket_details=ticket_details,
+                               carried_over=carried_over)
     existing = None
     for marker in CONSOLIDATED_MARKERS:
         existing = find_marker_note_gitlab(
             api_url, project_id, iid, token, marker)
         if existing is not None:
             break
-    if existing is not None:
+    if existing is not None and not supersede:
         raise DuplicateReviewPost(existing.get("id"))
-    print("Posting rollup...", file=sys.stderr)
-    note = gitlab_request(
-        "POST",
-        f"{api_url}/projects/{project_id}/merge_requests/{iid}/notes",
-        token,
-        {"body": rollup_body}
-    )
-    print(f"Rollup posted: note {note.get('id')}", file=sys.stderr)
+    if existing is not None:
+        print("Superseding existing rollup note...", file=sys.stderr)
+        note = gitlab_request(
+            "PUT",
+            f"{api_url}/projects/{project_id}/merge_requests/{iid}"
+            f"/notes/{existing.get('id')}",
+            token,
+            {"body": rollup_body}
+        )
+        print(f"Rollup updated: note {existing.get('id')}", file=sys.stderr)
+    else:
+        print("Posting rollup...", file=sys.stderr)
+        note = gitlab_request(
+            "POST",
+            f"{api_url}/projects/{project_id}/merge_requests/{iid}/notes",
+            token,
+            {"body": rollup_body}
+        )
+        print(f"Rollup posted: note {note.get('id')}", file=sys.stderr)
 
     def post_fn(body, attempt):
         return post_inline_attempt(api_url, project_id, iid, token, body, attempt,
@@ -526,24 +544,37 @@ def post_review_gitlab(api_url, project_id, iid, token, sha, summary, findings, 
     return post_inline_findings(findings, diff, sha, post_fn)
 
 def post_review_github(api_url, repo, number, token, sha, summary, findings, diff,
-                       tickets=None, conformance=None, ticket_details=None):
+                       tickets=None, conformance=None, ticket_details=None,
+                       supersede=False, carried_over=None):
     """Post the consolidated review to GitHub: rollup as a PR conversation
-    comment + inline review comments. Returns (recorded, failed)."""
+    comment + inline review comments. Returns (recorded, failed).
+
+    With supersede=True (CHOMP-106 fresh review), an existing rollup
+    comment is updated in place with the new rollup body instead of
+    raising DuplicateReviewPost; inline findings post normally.
+    """
     rollup_body = build_rollup(sha, summary, findings, repo,
                                blob_base=f"https://github.com/{repo}/blob",
                                tickets=tickets, conformance=conformance,
-                               ticket_details=ticket_details)
+                               ticket_details=ticket_details,
+                               carried_over=carried_over)
     existing = None
     for marker in CONSOLIDATED_MARKERS:
         existing = github_backend.find_marker_comment(
             api_url, repo, number, token, marker)
         if existing is not None:
             break
-    if existing is not None:
+    if existing is not None and not supersede:
         raise DuplicateReviewPost(existing.get("id"))
-    print("Posting rollup...", file=sys.stderr)
-    comment = github_backend.post_issue_comment(api_url, repo, number, token, rollup_body)
-    print(f"Rollup posted: comment {comment.get('id')}", file=sys.stderr)
+    if existing is not None:
+        print("Superseding existing rollup comment...", file=sys.stderr)
+        github_backend.update_issue_comment(
+            api_url, repo, existing.get("id"), token, rollup_body)
+        print(f"Rollup updated: comment {existing.get('id')}", file=sys.stderr)
+    else:
+        print("Posting rollup...", file=sys.stderr)
+        comment = github_backend.post_issue_comment(api_url, repo, number, token, rollup_body)
+        print(f"Rollup posted: comment {comment.get('id')}", file=sys.stderr)
 
     def post_fn(body, attempt):
         return github_backend.post_review_comment_attempt(
@@ -690,8 +721,45 @@ def conformance_section_lines(tickets, ticket_details, conformance):
     return lines
 
 
+def carried_over_section_lines(carried_over):
+    """Render the "Carried over from the previous review" section, or [].
+
+    carried_over is None (historical output, byte-identical) or the list
+    carryover.py collected from the previous review's still-open
+    threads after the carry-over verification pass: {"severity",
+    "title", "path", "line"} dicts. The findings themselves stay in
+    their original threads; the section names them in the new rollup so
+    a fresh review never silently drops them (CHOMP-106).
+    """
+    items = []
+    for entry in carried_over or []:
+        if not isinstance(entry, dict):
+            continue
+        badge = severity_badge(entry.get("severity", "Low"))
+        title = entry.get("title") or "Untitled finding"
+        path = entry.get("path") or ""
+        line = entry.get("line")
+        loc = ""
+        if path:
+            loc = f" ({path}:{line})" if line else f" ({path})"
+        items.append(f"- {badge} — {title}{loc}")
+    if not items:
+        return []
+    return [
+        "## Carried over from the previous review",
+        "",
+        "These findings were re-verified against this head and are still "
+        "open. They remain in their original review threads and keep "
+        "gating this pull request until they are addressed.",
+        "",
+        *items,
+        "",
+    ]
+
+
 def build_rollup(sha, summary, findings, project_path, blob_base=None,
-                 tickets=None, conformance=None, ticket_details=None):
+                 tickets=None, conformance=None, ticket_details=None,
+                 carried_over=None):
     """Build the rollup comment markdown.
 
     blob_base overrides the blob-link prefix (GitHub passes
@@ -700,7 +768,10 @@ def build_rollup(sha, summary, findings, project_path, blob_base=None,
     the historical output byte-identical; pass [] or [keys...] to note
     the linked-ticket outcome. conformance is the parsed LLM conformance
     object (or None); ticket_details carries {"key","title","url"} dicts
-    for the tickets list. All new params default to no-section output.
+    for the tickets list. carried_over (CHOMP-106) is None by default,
+    which keeps the historical output byte-identical; a non-empty list
+    renders the carried-over section after the findings. All new params
+    default to no-section output.
     """
     # Count by severity
     counts = {"Critical": 0, "High": 0, "Medium": 0, "Low": 0}
@@ -771,6 +842,7 @@ def build_rollup(sha, summary, findings, project_path, blob_base=None,
             "",
         ])
 
+    lines.extend(carried_over_section_lines(carried_over))
     lines.extend(ticket_note_lines(tickets))
     lines.extend(conformance_section_lines(tickets, ticket_details,
                                            conformance))
@@ -824,7 +896,8 @@ def write_recorded_json(iid, sha, platform, recorded, failed, tickets,
 
 
 def post_and_record(platform, args, summary, findings, diff, ticket_keys,
-                    conformance, ticket_details, api_url, project_id, gitlab_token):
+                    conformance, ticket_details, api_url, project_id, gitlab_token,
+                    supersede=False, carried_over=None):
     """Shared publish tail: post through the platform backend, then write
     forge-recorded.json in its current shape for the verify path.
 
@@ -860,12 +933,14 @@ def post_and_record(platform, args, summary, findings, diff, ticket_keys,
             recorded, failed = post_review_github(
                 gh_api, gh_repo, args.iid, gh_token, args.sha, summary, findings, diff,
                 tickets=ticket_keys, conformance=conformance,
-                ticket_details=ticket_details)
+                ticket_details=ticket_details,
+                supersede=supersede, carried_over=carried_over)
         else:
             recorded, failed = post_review_gitlab(
                 api_url, project_id, args.iid, gitlab_token, args.sha, summary, findings, diff,
                 tickets=ticket_keys, conformance=conformance,
-                ticket_details=ticket_details)
+                ticket_details=ticket_details,
+                supersede=supersede, carried_over=carried_over)
     except DuplicateReviewPost as e:
         # No-op, not a verify invocation: a concurrent run posted first.
         # Verify routing is the workflow re-check's job; just record the
@@ -909,8 +984,29 @@ def main():
     parser.add_argument("--prompt-dir", default=".forge/prompts")
     parser.add_argument("--ticket", default=None,
                         help="Path to ticket.md artifact (quoted context)")
+    parser.add_argument("--supersede", action="store_true",
+                        help="Fresh review (CHOMP-106): update the existing "
+                             "consolidated review in place instead of "
+                             "suppressing this run as a duplicate")
+    parser.add_argument("--carried-over", default=None,
+                        help="Path to the carried-over findings JSON "
+                             "written by carryover.py (CHOMP-106)")
     parser.add_argument("--dry-run", action="store_true", help="Don't post, just print")
     args = parser.parse_args()
+
+    carried_over = None
+    if args.carried_over:
+        try:
+            with open(args.carried_over) as f:
+                carried_over = json.load(f)
+        except (OSError, ValueError) as e:
+            print(f"ERROR: cannot load carried-over findings "
+                  f"{args.carried_over}: {e}", file=sys.stderr)
+            sys.exit(1)
+        if not isinstance(carried_over, list):
+            print("ERROR: carried-over findings must be a JSON array",
+                  file=sys.stderr)
+            sys.exit(1)
 
     platform = detect_platform()
 
@@ -971,7 +1067,8 @@ def main():
                               "conformance": conformance}, indent=2))
             return
         post_and_record(platform, args, summary, findings, diff, ticket_keys,
-                        conformance, ticket_details, api_url, project_id, gitlab_token)
+                        conformance, ticket_details, api_url, project_id, gitlab_token,
+                        supersede=args.supersede, carried_over=carried_over)
         return
 
     if not (args.pr_agent and args.thermos_a and args.thermos_b):
@@ -1050,7 +1147,8 @@ def main():
         return
 
     post_and_record(platform, args, summary, findings, diff, ticket_keys,
-                    conformance, ticket_details, api_url, project_id, gitlab_token)
+                    conformance, ticket_details, api_url, project_id, gitlab_token,
+                    supersede=args.supersede, carried_over=carried_over)
 
 if __name__ == "__main__":
     main()
