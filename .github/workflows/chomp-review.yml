@@ -195,7 +195,7 @@ on:
         type: string
         default: "5455197"
       model:
-        description: "OpenRouter model ID (empty = CHOMP_MODEL variable, else Chomp default)"
+        description: "OpenRouter model ID (empty = CHOMP_MODEL variable; one of the two is required, Chomp has no default model)"
         type: string
         default: ""
       reasoning_effort:
@@ -283,8 +283,10 @@ jobs:
           # context resolves against the CALLER repo, and an
           # org-level variable reaches every consumer, so a model
           # swap becomes a settings change - no release, no pin
-          # bump. Empty at both levels leaves the value empty here
-          # and each transport applies its own code default.
+          # bump. CHOMP-107: there is no code default behind this
+          # resolution. A model empty at both levels fails the run
+          # here, before any OpenRouter call; the reasoning effort
+          # still falls back to its code default when empty.
           MODEL_INPUT: ${{ inputs.model }}
           MODEL_VAR: ${{ vars.CHOMP_MODEL }}
           REASONING_INPUT: ${{ inputs.reasoning_effort }}
@@ -292,11 +294,16 @@ jobs:
         run: |
           ref="${CHOMP_REF:-${FORGE_REF:-$OWN_WORKFLOW_SHA}}"
           echo "Chomp scripts checkout ref: $ref"
+          resolved_model="${MODEL_INPUT:-$MODEL_VAR}"
+          if [ -z "$resolved_model" ]; then
+            echo "::error::No model configured: set the model input or the CHOMP_MODEL Actions variable (caller or org level). Chomp has no default model and will not substitute one (CHOMP-107)."
+            exit 1
+          fi
           {
             echo "ref=$ref"
             echo "app_id=${CHOMP_APP_ID:-$FORGE_APP_ID}"
             echo "agent=${CHOMP_AGENT:-$FORGE_AGENT}"
-            echo "model=${MODEL_INPUT:-$MODEL_VAR}"
+            echo "model=$resolved_model"
             echo "reasoning_effort=${REASONING_INPUT:-$REASONING_VAR}"
           } >> "$GITHUB_OUTPUT"
 
@@ -594,7 +601,11 @@ jobs:
             fallback "PR-Agent skipped: no .pr_agent.toml in the caller repo."
             exit 0
           fi
-          MODEL="${FORGE_MODEL:-openrouter/meta/muse-ember-1.1:free}"
+          MODEL="${FORGE_MODEL:-}"
+          if [ -z "$MODEL" ]; then
+            echo "::error::No model configured: FORGE_MODEL is empty. Set the model input or the CHOMP_MODEL Actions variable. Chomp has no default model and will not substitute one (CHOMP-107)."
+            exit 1
+          fi
           # CHOMP-97: max reasoning for the PR-Agent producer, via
           # PR-Agent 0.49's own reasoning config (same env the 2.0
           # adapter sets in agent/src/pr_agent.rs). CHOMP-105: the

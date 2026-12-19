@@ -48,7 +48,7 @@ Thermos is the pair of LLM review lenses, `.forge/thermos.py` plus two prompt fi
 - `thermos-correctness.md` for the correctness and security lens
 - `thermos-structure.md` for the structure and maintainability lens
 
-Each lens sends the pull request diff to an OpenRouter chat model and gets back a JSON array of findings. Every finding carries a file, a line range, a severity (Critical, High, Medium, Low), a category, a title, a description, evidence, fix focus areas, and a recommended fix. The shared client in `.forge/openrouter_client.py` calls the model at temperature 0.1 with a 16,000 token response cap. The model comes from `FORGE_MODEL` and defaults to `meta/muse-ember-1.1:free` on OpenRouter.
+Each lens sends the pull request diff to an OpenRouter chat model and gets back a JSON array of findings. Every finding carries a file, a line range, a severity (Critical, High, Medium, Low), a category, a title, a description, evidence, fix focus areas, and a recommended fix. The shared client in `.forge/openrouter_client.py` calls the model at temperature 0.1 with a 16,000 token response cap. The model comes from `FORGE_MODEL`, which must be configured (see below); Chomp has no default model and fails before any API call when none is set.
 
 The lenses read the diff. CI mode skips fetching full changed-file contents, so a finding rests on the diff and the context inside it.
 
@@ -203,7 +203,7 @@ Set these secrets on the consuming project:
 | `CHOMP_APP_PRIVATE_KEY` | Yes | Private key of your Chomp GitHub App. (The pre-rename name `FORGE_APP_PRIVATE_KEY` is still accepted.) The workflow mints a short-lived token from it, and your app's identity posts the reviews. |
 | `LINEAR_API_KEY` | No | Chomp's ticket step fetches linked Linear issues with it and forwards it to the PR-Agent producer step. Absence changes nothing: GitHub-issue linking still works, Linear tickets just are not fetched. |
 
-The reusable workflow also takes a `model` input for the review model. Default: `openrouter/meta/muse-ember-1.1:free`. The `openrouter/` prefix comes off before direct API calls.
+The reusable workflow also takes a `model` input for the review model. There is no default: the input or the `CHOMP_MODEL` Actions variable must name one, or the run fails before any model call. The `openrouter/` prefix comes off before direct API calls.
 
 ### Changing the model or reasoning effort without a release
 
@@ -211,7 +211,7 @@ The model and the reasoning effort are runtime settings (CHOMP-105), resolved in
 
 1. The caller's `model` / `reasoning_effort` workflow inputs, when set.
 2. The `CHOMP_MODEL` / `CHOMP_REASONING_EFFORT` GitHub Actions variables. In a reusable workflow, variables resolve against the caller repo, and an organization-level variable reaches every repo in the org — so setting `CHOMP_MODEL` once at the org level changes the review model for every consumer at once.
-3. The compiled-in defaults (`meta/muse-ember-1.1:free`, reasoning effort `max`).
+3. Nothing behind them for the model: if neither level names one, the run fails with a clear error before any OpenRouter call (CHOMP-107 — there is no compiled-in default model; an unconfigured caller once silently reviewed on a hard-coded slug and burned credit on the wrong model). The reasoning effort alone keeps a compiled-in default (`max`).
 
 Changing either variable takes effect on the next review run. No chomp-reviewer release and no consumer pin bump is needed. One coupling to know: the output cap (`MAX_TOKENS`) stays in code because it is derived from the model, so a variable-driven swap to a model with a different output maximum still needs a code check that the cap fits the new model.
 
@@ -259,7 +259,7 @@ Every adopter-visible setting on the 2.0 path, defaults verified against the shi
 | Setting | Shipped default | Set by | Meaning |
 |---------|----------------|--------|---------|
 | `forge_agent` | `off` | workflow input | `off`: 1.x behavior. `on`: 2.0 runs and posts. `shadow`: 2.0 runs, 1.x posts, 2.0 findings + decision log upload as artifacts. |
-| `model` | `openrouter/meta/muse-ember-1.1:free` | workflow input, else `CHOMP_MODEL` Actions variable, else default | Review model for every 2.0 session and for PR-Agent. The `openrouter/` prefix is stripped before direct API calls. Per-lens model overrides are not implemented. |
+| `model` | *(none — required)* | workflow input, else `CHOMP_MODEL` Actions variable | Review model for every 2.0 session and for PR-Agent. The `openrouter/` prefix is stripped before direct API calls. Per-lens model overrides are not implemented. |
 | `reasoning_effort` | `max` | workflow input, else `CHOMP_REASONING_EFFORT` Actions variable, else default | Reasoning effort sent on every model call, on both the 2.0 and 1.x paths and for PR-Agent. |
 | `pr_agent_version` | `0.49.0` | workflow input | PR-Agent version installed unmodified from PyPI. |
 | `max_diff_lines` | `2000` | workflow input | Largest PR diff Chomp will review, in changed lines (additions + deletions). A bigger PR gets the consolidated review posted with a single size verdict and the review job fails; no producers run. |

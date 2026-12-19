@@ -430,7 +430,12 @@ class RuntimeModelConfigWorkflowTest(unittest.TestCase):
         self.assertIn("MODEL_VAR: ${{ vars.CHOMP_MODEL }}", body)
         self.assertIn("REASONING_INPUT: ${{ inputs.reasoning_effort }}", body)
         self.assertIn("REASONING_VAR: ${{ vars.CHOMP_REASONING_EFFORT }}", body)
-        self.assertIn('echo "model=${MODEL_INPUT:-$MODEL_VAR}"', body)
+        self.assertIn('resolved_model="${MODEL_INPUT:-$MODEL_VAR}"', body)
+        self.assertIn('echo "model=$resolved_model"', body)
+        # CHOMP-107: an empty resolution fails the step before any
+        # model step runs; there is no code default behind it.
+        self.assertIn('if [ -z "$resolved_model" ]; then', body)
+        self.assertIn("No model configured", body)
         self.assertIn(
             'echo "reasoning_effort=${REASONING_INPUT:-$REASONING_VAR}"', body)
 

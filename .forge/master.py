@@ -11,7 +11,7 @@ Usage:
 
 Environment:
     OPENROUTER_API_KEY: API key for OpenRouter
-    FORGE_MODEL: model to use (default: openrouter/meta/muse-ember-1.1:free)
+    FORGE_MODEL: model to use (required; Chomp has no default model)
     FORGE_PLATFORM: "github" or "gitlab" (default: github under GitHub
         Actions, gitlab otherwise)
     GitLab: PR_AGENT_GITLAB_TOKEN, CI_API_V4_URL, CI_PROJECT_ID
@@ -1030,8 +1030,6 @@ def main():
             print("ERROR: PR_AGENT_GITLAB_TOKEN not set", file=sys.stderr)
             sys.exit(1)
 
-    model = get_model()
-
     # 2.0 post-only path: chomp already synthesized. The LLM half is
     # skipped entirely; findings, summary, and conformance come from
     # chomp's outputs and post through the unchanged posting half.
@@ -1075,6 +1073,10 @@ def main():
         print("ERROR: 1.x path requires --pr-agent, --thermos-a, and --thermos-b",
               file=sys.stderr)
         sys.exit(1)
+
+    # Resolved here, past the post-only return: that path makes no
+    # model call and must not demand a configured model (CHOMP-107).
+    model = get_model()
 
     # Load inputs
     with open(args.pr_agent) as f:

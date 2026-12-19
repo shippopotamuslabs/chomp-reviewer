@@ -28,6 +28,10 @@ pub trait ModelTransport {
 pub enum TransportError {
     /// `OPENROUTER_API_KEY` was not set (or was blank) in `from_env`.
     MissingApiKey,
+    /// `FORGE_MODEL` was not set (or was blank) in `from_env`. There
+    /// is no default model (CHOMP-107): an unconfigured run fails
+    /// here instead of silently reviewing on a substituted model.
+    MissingModel,
     /// The rendered request body could not be serialized for the wire.
     Render(String),
     /// The provider answered with a non-2xx status; the body is kept for
@@ -49,6 +53,13 @@ impl fmt::Display for TransportError {
         match self {
             TransportError::MissingApiKey => {
                 write!(f, "OPENROUTER_API_KEY is not set")
+            }
+            TransportError::MissingModel => {
+                write!(
+                    f,
+                    "FORGE_MODEL is not set: no model is configured \
+                           and Chomp has no default model"
+                )
             }
             TransportError::Render(detail) => {
                 write!(f, "cannot render model request: {detail}")
@@ -90,9 +101,9 @@ impl TransportError {
             TransportError::Network(_) | TransportError::MalformedResponse(_) => {
                 (ModelApiErrorClass::Transient, None, None)
             }
-            TransportError::MissingApiKey | TransportError::Render(_) => {
-                (ModelApiErrorClass::Permanent, None, None)
-            }
+            TransportError::MissingApiKey
+            | TransportError::MissingModel
+            | TransportError::Render(_) => (ModelApiErrorClass::Permanent, None, None),
         };
         ModelTurnFailureReport {
             error_class,

@@ -305,5 +305,53 @@ class ReasoningEffortOverrideTest(unittest.TestCase):
         self.assertEqual(self._payload(fake)["reasoning"], {"effort": "low"})
 
 
+class GetModelTest(unittest.TestCase):
+    """CHOMP-107: there is no default model. FORGE_MODEL unset or
+    blank exits before any OpenRouter call; a configured value is
+    returned with the openrouter/ prefix stripped."""
+
+    def test_unset_model_exits(self):
+        with mock.patch.dict(os.environ, {}, clear=True), \
+                mock.patch.object(client.sys, "stderr", io.StringIO()) as err:
+            with self.assertRaises(SystemExit) as caught:
+                client.get_model()
+        self.assertEqual(caught.exception.code, 1)
+        self.assertIn("no model configured", err.getvalue())
+
+    def test_blank_model_exits(self):
+        with mock.patch.dict(
+                os.environ, {"FORGE_MODEL": "  "}, clear=True):
+            with self.assertRaises(SystemExit):
+                client.get_model()
+
+    def test_configured_model_returned_prefix_stripped(self):
+        with mock.patch.dict(os.environ, {
+                "FORGE_MODEL": "openrouter/meta/muse-ember-1.1"}, clear=True):
+            self.assertEqual(client.get_model(), "meta/muse-ember-1.1")
+        with mock.patch.dict(os.environ, {
+                "FORGE_MODEL": "meta/muse-ember-1.1"}, clear=True):
+            self.assertEqual(client.get_model(), "meta/muse-ember-1.1")
+
+
+class AttributionHeadersTest(unittest.TestCase):
+    """CHOMP-107: OpenRouter labels activity by the HTTP-Referer
+    domain. The header pointed at the retired GitLab Stratum project,
+    so every Chomp call (running on GitHub Actions) showed up in the
+    OpenRouter activity feed as "Gitlab". The referer must name this
+    repo on GitHub."""
+
+    def test_request_carries_github_referer_and_title(self):
+        fake = _CapturingUrlopen([_success("ok")])
+        with mock.patch.object(client.urllib.request, "urlopen", fake):
+            result = client.call_openrouter("KEY", "model", "prompt")
+        self.assertEqual(result, "ok")
+        self.assertEqual(len(fake.captured), 1)
+        req = fake.captured[0]
+        self.assertEqual(
+            req.get_header("Http-referer"),
+            "https://github.com/shippopotamuslabs/chomp-reviewer")
+        self.assertEqual(req.get_header("X-title"), "Chomp Code Reviewer")
+
+
 if __name__ == "__main__":
     unittest.main()

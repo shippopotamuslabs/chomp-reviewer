@@ -65,13 +65,12 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// Model fallback shared with the transport: `resolve_model` there is
-/// private to the lib target, so the `DEFAULT_MODEL` fallback rule is
-/// replicated here (trim, strip the `openrouter/` prefix, fall back)
-/// and the `openrouter/` routing prefix is then applied when the
-/// resolved value carries no provider prefix.
-use chomp::transport::DEFAULT_MODEL;
-
+/// Model resolution shared with the transport: `resolve_model`
+/// there is private to the lib target, so its rule is replicated
+/// here (trim, strip the `openrouter/` prefix, nothing usable →
+/// no model) and the `openrouter/` routing prefix is then applied
+/// when the resolved value carries no provider prefix. There is
+/// no default model (CHOMP-107).
 use crate::outputs::{Finding, Severity};
 
 /// The category every finding converted from a PR-Agent key issue
@@ -412,7 +411,12 @@ fn build_invocation(
     let python = lookup("FORGE_PR_AGENT_PYTHON")
         .filter(|value| !value.trim().is_empty())
         .unwrap_or_else(|| "python3".to_string());
-    let model = resolve_pr_agent_model(lookup("FORGE_MODEL"));
+    let model = resolve_pr_agent_model(lookup("FORGE_MODEL")).ok_or_else(|| {
+        "missing required environment variable FORGE_MODEL: \
+         refusing to run PR-Agent against a model nobody configured \
+         (Chomp has no default model)"
+            .to_string()
+    })?;
     let reasoning_effort = resolve_pr_agent_reasoning_effort(lookup("CHOMP_REASONING_EFFORT"));
 
     // JSON-list encoding, exactly as the Chunk 0 probe verified
@@ -535,7 +539,7 @@ fn build_invocation(
 
 /// Reasoning effort for the PR-Agent producer (CHOMP-97): PR-Agent
 /// 0.49's documented maximum. Mirrors `REASONING_EFFORT` in the
-/// transport, replicated here like the `DEFAULT_MODEL` rule below.
+/// transport, replicated here like the model rule below.
 const REASONING_EFFORT: &str = "max";
 
 /// Resolve the PR-Agent reasoning effort from a raw
@@ -551,30 +555,25 @@ fn resolve_pr_agent_reasoning_effort(raw: Option<String>) -> String {
 }
 
 /// Resolve the `CONFIG__MODEL` value: the transport's rule (trim,
-/// strip the `openrouter/` prefix, `DEFAULT_MODEL` fallback —
-/// replicated because `transport::resolve_model` is private) followed
-/// by exactly one `openrouter/` routing prefix. The prefix is applied
-/// unconditionally rather than only to bare names: the subprocess
-/// authenticates solely to OpenRouter (`OPENROUTER__KEY` is the only
-/// model credential it receives), so every value must route through
-/// litellm's OpenRouter provider — a passed-through `anthropic/...`
-/// would make litellm try Anthropic with no key. This reproduces the
-/// 1.x precedent exactly (`openrouter/meta/muse-ember-1.1:free`)
-/// and round-trips it.
-fn resolve_pr_agent_model(raw: Option<String>) -> String {
-    let resolved = match raw {
-        Some(raw) => {
-            let trimmed = raw.trim();
-            let stripped = trimmed.strip_prefix("openrouter/").unwrap_or(trimmed);
-            if stripped.is_empty() {
-                DEFAULT_MODEL.to_string()
-            } else {
-                stripped.to_string()
-            }
-        }
-        None => DEFAULT_MODEL.to_string(),
-    };
-    format!("openrouter/{resolved}")
+/// strip the `openrouter/` prefix, nothing usable → `None` —
+/// replicated because `transport::resolve_model` is private)
+/// followed by exactly one `openrouter/` routing prefix. The
+/// prefix is applied unconditionally rather than only to bare
+/// names: the subprocess authenticates solely to OpenRouter
+/// (`OPENROUTER__KEY` is the only model credential it receives),
+/// so every value must route through litellm's OpenRouter
+/// provider — a passed-through `anthropic/...` would make litellm
+/// try Anthropic with no key. `None` propagates to the caller,
+/// which refuses to spawn: there is no default model (CHOMP-107).
+fn resolve_pr_agent_model(raw: Option<String>) -> Option<String> {
+    let raw = raw?;
+    let trimmed = raw.trim();
+    let stripped = trimmed.strip_prefix("openrouter/").unwrap_or(trimmed);
+    if stripped.is_empty() {
+        None
+    } else {
+        Some(format!("openrouter/{stripped}"))
+    }
 }
 
 /// Fresh per-run dir: the established nonce pattern
@@ -1077,28 +1076,29 @@ esac
 
     #[test]
     fn model_resolution_adds_openrouter_prefix_only_when_bare() {
-        assert_eq!(
-            resolve_pr_agent_model(None),
-            format!("openrouter/{DEFAULT_MODEL}")
-        );
+        // Unset → None: no default model (CHOMP-107); the caller
+        // refuses to spawn.
+        assert_eq!(resolve_pr_agent_model(None), None);
         assert_eq!(
             resolve_pr_agent_model(Some(
                 "openrouter/meta/muse-spark-1.3-contributor".to_string()
             )),
-            "openrouter/meta/muse-spark-1.3-contributor".to_string()
+            Some("openrouter/meta/muse-spark-1.3-contributor".to_string())
         );
         assert_eq!(
             resolve_pr_agent_model(Some("anthropic/claude-x".to_string())),
-            "openrouter/anthropic/claude-x"
+            Some("openrouter/anthropic/claude-x".to_string())
         );
         assert_eq!(
             resolve_pr_agent_model(Some("bare-model".to_string())),
-            "openrouter/bare-model"
+            Some("openrouter/bare-model".to_string())
         );
+        // Prefix-only strips to empty → None.
         assert_eq!(
             resolve_pr_agent_model(Some("openrouter/".to_string())),
-            format!("openrouter/{DEFAULT_MODEL}")
+            None
         );
+        assert_eq!(resolve_pr_agent_model(Some("  ".to_string())), None);
     }
 
     // -- live-env runs (serialized through ENV_LOCK) -------------------

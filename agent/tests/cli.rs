@@ -136,16 +136,24 @@ fn run(args: &[String]) -> Output {
     // tests must never depend on the developer's real environment, so
     // the token is always stripped (a recorded producer_error outage
     // is the deterministic expectation).
+    // CHOMP-107: the binary fails closed without a configured model,
+    // so the harness always configures one explicitly.
     Command::new(env!("CARGO_BIN_EXE_chomp"))
         .args(args)
+        .env("FORGE_MODEL", "test/model")
         .env_remove("GITHUB__USER_TOKEN")
         .output()
         .expect("run chomp binary")
 }
 
 fn run_with_env(args: &[String], envs: &[(&str, &str)]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_chomp"))
-        .args(args)
+    // CHOMP-107: configure a model unless the test overrides it.
+    let mut command = Command::new(env!("CARGO_BIN_EXE_chomp"));
+    command.args(args);
+    if !envs.iter().any(|(name, _)| *name == "FORGE_MODEL") {
+        command.env("FORGE_MODEL", "test/model");
+    }
+    command
         .envs(envs.iter().copied())
         .env_remove("GITHUB__USER_TOKEN")
         .output()
@@ -354,6 +362,28 @@ fn help_documents_the_full_cli_contract() {
             "help is missing {expected}:\n{stdout}"
         );
     }
+}
+
+#[test]
+fn missing_model_exits_two_and_names_the_missing_configuration() {
+    // CHOMP-107: no configured model → fail closed before any
+    // OpenRouter call, with the error naming what is missing. There
+    // is no default model to fall back to.
+    let fixture = Fixture::new("no-model");
+    fixture.write_diff();
+    let output = Command::new(env!("CARGO_BIN_EXE_chomp"))
+        .args(fixture.review_args())
+        .env("OPENROUTER_API_KEY", "test-key")
+        .env_remove("FORGE_MODEL")
+        .env_remove("GITHUB__USER_TOKEN")
+        .output()
+        .expect("run chomp binary");
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("FORGE_MODEL is not set"),
+        "stderr names the missing configuration: {stderr}"
+    );
 }
 
 #[test]
