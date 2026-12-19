@@ -15,8 +15,23 @@ import urllib.error
 
 
 def get_model():
-    """Get the model ID, stripping the openrouter/ provider prefix if present."""
-    model = os.environ.get("FORGE_MODEL") or "openrouter/meta/muse-ember-1.1:free"
+    """Get the configured model ID, stripping the openrouter/ prefix.
+
+    There is no default model (CHOMP-107): FORGE_MODEL must be set
+    (the reusable workflow resolves it from the caller's model input
+    or the CHOMP_MODEL Actions variable). Unset or blank exits with a
+    clear error before any OpenRouter call is made — Chomp never
+    substitutes a model the operator did not configure. (The previous
+    fallback to a hard-coded slug is what let an unconfigured caller
+    silently burn credit on the wrong model.)
+    """
+    model = (os.environ.get("FORGE_MODEL") or "").strip()
+    if not model:
+        print("ERROR: no model configured: FORGE_MODEL is unset or "
+              "blank. Set the caller's model input or the CHOMP_MODEL "
+              "Actions variable. Chomp has no default model and will "
+              "not substitute one.", file=sys.stderr)
+        sys.exit(1)
     if model.startswith("openrouter/"):
         model = model[len("openrouter/"):]
     return model
@@ -33,10 +48,11 @@ RATE_LIMIT_BASE_DELAY_SECONDS = 2.0
 RATE_LIMIT_MAX_DELAY_SECONDS = 60.0
 
 # Reasoning effort sent on every request (CHOMP-97): OpenRouter's
-# unified reasoning.effort parameter, at its maximum level. The
-# default model (meta/muse-ember-1.1:free) lists reasoning and
-# reasoning_effort among its supported parameters in OpenRouter's
-# model metadata. Mirrors REASONING_EFFORT in agent/src/transport.rs.
+# unified reasoning.effort parameter, at its maximum level. Muse
+# Ember 1.1 (the model the org variable currently names) lists
+# reasoning and reasoning_effort among its supported parameters in
+# OpenRouter's model metadata. Mirrors REASONING_EFFORT in
+# agent/src/transport.rs.
 REASONING_EFFORT = "max"
 
 # Runtime override for the reasoning effort (CHOMP-105): the
@@ -55,20 +71,22 @@ def get_reasoning_effort():
     return effort or REASONING_EFFORT
 
 # Default output cap for every request (CHOMP-104, superseding the
-# CHOMP-98 DeepSeek figure): the default model's real output
-# maximum (Muse Ember 1.1: 524,288 tokens on its Google endpoint;
-# the Meta endpoint lists a higher cap, so 524,288 is the value
-# both endpoints accept). At the old 16,000 a max-reasoning call
-# could spend the whole budget on reasoning and return empty
-# content. Mirrors MAX_TOKENS in agent/src/transport.rs.
+# CHOMP-98 DeepSeek figure): Muse Ember 1.1's real output
+# maximum (524,288 tokens on its Google endpoint; the Meta endpoint
+# lists a higher cap, so 524,288 is the value both endpoints
+# accept). At the old 16,000 a max-reasoning call could spend the
+# whole budget on reasoning and return empty content. The cap is
+# Ember's, so a model swap to a model with a different output
+# maximum needs a code check here. Mirrors MAX_TOKENS in
+# agent/src/transport.rs.
 MAX_TOKENS = 524288
 
 # Provider routing filter (CHOMP-103, made model-conditional in
 # CHOMP-105): DeepSeek models are pinned to fp8/bf16 endpoints -
 # fp4 endpoints down-quantize DeepSeek's native FP8 dense trunk
 # and degrade reviews. The filter applies ONLY to DeepSeek slugs:
-# the Ember default's endpoints report quantization "unknown", so
-# an unconditional filter would leave zero eligible endpoints and
+# Ember's endpoints report quantization "unknown", so an
+# unconditional filter would leave zero eligible endpoints and
 # fail every request. Making it model-conditional means a runtime
 # model flip (CHOMP-105 variables) back to a DeepSeek slug
 # restores the fp4 protection automatically.
@@ -125,7 +143,7 @@ def _post_chat_completion(api_key, data):
             headers={
                 "Content-Type": "application/json",
                 "Authorization": f"Bearer {api_key}",
-                "HTTP-Referer": "https://gitlab.com/browntown.development-group/stratum",
+                "HTTP-Referer": "https://github.com/shippopotamuslabs/chomp-reviewer",
                 "X-Title": "Chomp Code Reviewer",
             },
         )

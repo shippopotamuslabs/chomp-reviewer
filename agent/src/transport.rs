@@ -30,30 +30,28 @@ use serde_json::{json, Map, Value};
 
 use crate::model_transport::{ModelTransport, TransportError};
 
-/// Model used when `FORGE_MODEL` is unset (the 1.x convention from
-/// `.forge/openrouter_client.py`, with the `openrouter/` prefix stripped).
-pub const DEFAULT_MODEL: &str = "meta/muse-ember-1.1:free";
-
 /// OpenRouter API root; `OPENROUTER_BASE_URL` overrides it (the test seam
 /// for the stub-server loop tests).
 pub const DEFAULT_BASE_URL: &str = "https://openrouter.ai/api/v1";
 
 /// Sampling constants from the 1.x client: `ModelRequest` carries no
 /// sampling parameters, so the transport owns them. `MAX_TOKENS` is
-/// the default model's real output maximum (Muse Ember 1.1:
-/// 524,288 tokens on its Google endpoint; the Meta endpoint lists a
-/// higher cap, so 524,288 is the value both endpoints accept,
-/// CHOMP-104, superseding the CHOMP-98 DeepSeek figure); at 16,000
+/// Muse Ember 1.1's real output maximum (524,288 tokens on its
+/// Google endpoint; the Meta endpoint lists a higher cap, so
+/// 524,288 is the value both endpoints accept, CHOMP-104,
+/// superseding the CHOMP-98 DeepSeek figure); at 16,000
 /// a max-reasoning call could spend the whole budget on reasoning
-/// and return empty content.
+/// and return empty content. The cap is Ember's, so a model swap
+/// to a model with a different output maximum needs a code check
+/// here.
 const MAX_TOKENS: u64 = 524_288;
 const TEMPERATURE: f64 = 0.1;
 
 /// Reasoning effort sent on every request (CHOMP-97): OpenRouter's
-/// unified `reasoning.effort` parameter, at its maximum level. The
-/// default model (`meta/muse-ember-1.1:free`) lists `reasoning` and
-/// `reasoning_effort` among its supported parameters in OpenRouter's
-/// model metadata.
+/// unified `reasoning.effort` parameter, at its maximum level. Muse
+/// Ember 1.1 (the model the org variable currently names) lists
+/// `reasoning` and `reasoning_effort` among its supported parameters
+/// in OpenRouter's model metadata.
 const REASONING_EFFORT: &str = "max";
 
 /// Environment variable carrying the runtime reasoning-effort
@@ -139,7 +137,7 @@ impl OpenRouterTransport {
     }
 
     /// Build a transport from the environment:
-    /// `OPENROUTER_API_KEY` (required), `FORGE_MODEL` (optional,
+    /// `OPENROUTER_API_KEY` (required), `FORGE_MODEL` (required,
     /// `openrouter/` prefix stripped, 1.x convention), and
     /// `OPENROUTER_BASE_URL` (optional override / test seam).
     pub fn from_env() -> Result<Self, TransportError> {
@@ -147,7 +145,8 @@ impl OpenRouterTransport {
             .ok()
             .filter(|key| !key.trim().is_empty())
             .ok_or(TransportError::MissingApiKey)?;
-        let model = resolve_model(env::var("FORGE_MODEL").ok());
+        let model =
+            resolve_model(env::var("FORGE_MODEL").ok()).ok_or(TransportError::MissingModel)?;
         let base_url = env::var("OPENROUTER_BASE_URL")
             .ok()
             .filter(|url| !url.trim().is_empty())
@@ -223,20 +222,21 @@ impl ModelTransport for OpenRouterTransport {
     }
 }
 
-/// Resolve the effective model from a raw `FORGE_MODEL` value: trim,
-/// strip the `openrouter/` prefix (1.x convention), and fall back to
-/// [`DEFAULT_MODEL`] when nothing usable remains — including the
-/// prefix-only value `"openrouter/"`, which strips to empty.
-fn resolve_model(raw: Option<String>) -> String {
-    let Some(raw) = raw else {
-        return DEFAULT_MODEL.to_string();
-    };
+/// Resolve the effective model from a raw `FORGE_MODEL` value: trim
+/// and strip the `openrouter/` prefix (1.x convention). Returns
+/// `None` when nothing usable remains — including the prefix-only
+/// value `"openrouter/"`, which strips to empty. There is no
+/// default model (CHOMP-107): the caller turns `None` into
+/// [`TransportError::MissingModel`] and the run fails before any
+/// OpenRouter call.
+fn resolve_model(raw: Option<String>) -> Option<String> {
+    let raw = raw?;
     let trimmed = raw.trim();
     let stripped = trimmed.strip_prefix("openrouter/").unwrap_or(trimmed);
     if stripped.is_empty() {
-        DEFAULT_MODEL.to_string()
+        None
     } else {
-        stripped.to_string()
+        Some(stripped.to_string())
     }
 }
 
@@ -948,27 +948,25 @@ mod tests {
 
     #[test]
     fn model_resolution_table() {
-        // Unset → the default.
-        assert_eq!(resolve_model(None), DEFAULT_MODEL);
+        // Unset → None: no default model (CHOMP-107); from_env turns
+        // this into TransportError::MissingModel.
+        assert_eq!(resolve_model(None), None);
         // A plain value passes through as itself.
         assert_eq!(
             resolve_model(Some("anthropic/claude-sonnet-4".to_string())),
-            "anthropic/claude-sonnet-4"
+            Some("anthropic/claude-sonnet-4".to_string())
         );
         // The openrouter/ prefix is stripped.
         assert_eq!(
             resolve_model(Some("openrouter/anthropic/claude-sonnet-4".to_string())),
-            "anthropic/claude-sonnet-4"
+            Some("anthropic/claude-sonnet-4".to_string())
         );
-        // Prefix-only strips to empty → the default (the prefix is
+        // Prefix-only strips to empty → None (the prefix is
         // stripped before the emptiness check).
-        assert_eq!(
-            resolve_model(Some("openrouter/".to_string())),
-            DEFAULT_MODEL
-        );
-        // Blank values fall back too.
-        assert_eq!(resolve_model(Some(String::new())), DEFAULT_MODEL);
-        assert_eq!(resolve_model(Some("  ".to_string())), DEFAULT_MODEL);
+        assert_eq!(resolve_model(Some("openrouter/".to_string())), None);
+        // Blank values are unusable too.
+        assert_eq!(resolve_model(Some(String::new())), None);
+        assert_eq!(resolve_model(Some("  ".to_string())), None);
     }
 
     // -- reasoning effort resolution (CHOMP-105) --------------------------

@@ -378,12 +378,16 @@ class ForgeReviewThreadsTest(unittest.TestCase):
 
 
 class GetModelTest(unittest.TestCase):
-    def test_empty_env_falls_back_to_default(self):
-        # The GitHub workflow passes FORGE_MODEL straight from an
-        # optional input; unset means set-but-empty in the step env.
+    def test_empty_env_fails_closed(self):
+        # CHOMP-107: there is no default model. The GitHub workflow
+        # passes FORGE_MODEL straight from an optional input; unset
+        # means set-but-empty in the step env, and that now exits
+        # instead of silently reviewing on a hard-coded slug. (The
+        # workflow's Resolve step also refuses an empty resolution
+        # before any step runs.)
         with mock.patch.dict(os.environ, {"FORGE_MODEL": ""}, clear=True):
-            self.assertEqual(openrouter_client.get_model(),
-                             "meta/muse-ember-1.1:free")
+            with self.assertRaises(SystemExit):
+                openrouter_client.get_model()
 
     def test_prefix_stripped(self):
         with mock.patch.dict(os.environ,

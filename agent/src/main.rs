@@ -73,7 +73,7 @@ Review arguments:\n\
 \n\
 Environment:\n\
   OPENROUTER_API_KEY     API key used by the model transport only\n\
-  FORGE_MODEL            Model for all sessions unless overridden\n\
+  FORGE_MODEL            Model for all sessions (required; no default)\n\
 \n\
 Exit codes:\n\
   0  Review produced, including a legitimately empty review\n\

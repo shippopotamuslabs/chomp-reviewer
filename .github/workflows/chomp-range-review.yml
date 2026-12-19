@@ -85,7 +85,7 @@ on:
         type: string
         default: "5455197"
       model:
-        description: "OpenRouter model ID (empty = CHOMP_MODEL variable, else Chomp default)"
+        description: "OpenRouter model ID (empty = CHOMP_MODEL variable; one of the two is required, Chomp has no default model)"
         type: string
         default: ""
       pr_agent_version:
@@ -228,7 +228,8 @@ jobs:
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
           # CHOMP-105: same runtime config resolution as
           # chomp-review.yml - caller input, else the Actions
-          # variable, else the transports' code defaults.
+          # variable. CHOMP-107: no code default behind it; an
+          # empty model fails in the transports before any call.
           FORGE_MODEL: ${{ inputs.model || vars.CHOMP_MODEL }}
           CHOMP_REASONING_EFFORT: ${{ vars.CHOMP_REASONING_EFFORT }}
           GITHUB__USER_TOKEN: ${{ steps.app-token.outputs.token }}
