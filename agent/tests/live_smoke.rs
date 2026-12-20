@@ -142,7 +142,7 @@ fn live_review_runs_end_to_end() {
         .args(fixture.review_args())
         .env("OPENROUTER_API_KEY", api_key)
         .env_remove("OPENROUTER_BASE_URL")
-        .env_remove("FORGE_MODEL")
+        .env("FORGE_MODEL", "meta/muse-ember-1.1")
         .output()
         .expect("run chomp binary");
 
