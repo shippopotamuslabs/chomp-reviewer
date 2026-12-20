@@ -6,6 +6,10 @@ permissions:
   contents: read
 jobs:
   live-smoke:
+    strategy:
+      fail-fast: false
+      matrix:
+        lane: [1, 2, 3]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     defaults:
