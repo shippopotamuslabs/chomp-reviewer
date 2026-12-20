@@ -171,6 +171,15 @@ jobs:
   # way, is the backstop for callers that omit one. The reusable
   # workflow also re-checks the head's provenance on a forced
   # review, so no caller shape can aim one at a fork.
+  # The caller block carries NO queue property (CHOMP-110):
+  # GitHub rejects the combination of queue: max with
+  # cancel-in-progress: true as a workflow validation error, and
+  # the expression above evaluates to true exactly on the
+  # issue_comment path - an approved @chomp run failed at job
+  # scheduling, the review job was never created, and the run
+  # concluded failure with no annotation. FIFO queuing lives in
+  # the reusable workflow's own job group (cancel-in-progress:
+  # false + queue: max, a valid combination), not here.
   chomp-review:
     needs: chomp-guard
     if: >-
@@ -180,7 +189,6 @@ jobs:
     concurrency:
       group: chomp-review-${{ github.event.pull_request.number || github.event.issue.number }}
       cancel-in-progress: ${{ github.event_name == 'issue_comment' }}
-      queue: max
     uses: shippopotamuslabs/chomp-reviewer/.github/workflows/chomp-review.yml@<sha> # v2.8.1
     with:
       chomp_agent: "on"

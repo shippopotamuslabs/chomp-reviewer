@@ -241,6 +241,24 @@ class CallerSnippetTest(unittest.TestCase):
             "cancel-in-progress: ${{ github.event_name == "
             "'issue_comment' }}", text)
         self.assertIn("pr_number: ${{ github.event.issue.number }}", text)
+        # CHOMP-110 regression: the caller concurrency block must not
+        # carry a queue property. GitHub rejects queue: max combined
+        # with cancel-in-progress: true as a workflow validation
+        # error, and the expression above evaluates to true exactly
+        # on issue_comment - an approved @chomp run (enclave run
+        # 50660064915) failed at job scheduling, the review job was
+        # never created, and @chomp fresh reviews never worked live.
+        # FIFO queuing belongs to the reusable workflow's own job
+        # group (cancel-in-progress: false + queue: max).
+        job_at = text.index("chomp-review:")
+        block_start = text.index("concurrency:", job_at)
+        block_end = text.index("uses:", block_start)
+        block = text[block_start:block_end]
+        self.assertIn("cancel-in-progress:", block)
+        self.assertNotIn(
+            "queue:", block,
+            "caller concurrency must not set queue: GitHub rejects "
+            "queue: max with cancel-in-progress: true (CHOMP-110)")
 
     def test_readme_caller_snippet(self):
         self._assert_snippet(_read(README), "<sha> # v2.8.1")
