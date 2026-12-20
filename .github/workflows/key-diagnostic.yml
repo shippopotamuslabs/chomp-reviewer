@@ -1,0 +1,48 @@
+name: Key Diagnostic
+on:
+  pull_request:
+    paths: [".github/workflows/key-diagnostic.yml"]
+jobs:
+  diag:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Inspect delivered secret shape (never prints the value)
+        env:
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+        run: |
+          v="$OPENROUTER_API_KEY"
+          echo "length: ${#v}"
+          case "$v" in sk-or-v1-*) echo "prefix_sk_or_v1: true";; *) echo "prefix_sk_or_v1: false";; esac
+          if printf %s "$v" | grep -q '[[:space:]]'; then echo "contains_whitespace: true"; else echo "contains_whitespace: false"; fi
+          printf %s "$v" | sha256sum | cut -c1-12 | sed 's/^/sha256_prefix: /'
+      - name: Curl auth key from the runner
+        env:
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+        run: |
+          code=$(curl -s -o /tmp/or.json -w "%{http_code}" https://openrouter.ai/api/v1/auth/key -H "Authorization: Bearer $OPENROUTER_API_KEY")
+          echo "auth_key_http: $code"
+          head -c 300 /tmp/or.json; echo
+      - name: Curl chat completions Ember from the runner
+        env:
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+        run: |
+          code=$(curl -s -o /tmp/or2.json -w "%{http_code}" -X POST https://openrouter.ai/api/v1/chat/completions -H "Authorization: Bearer $OPENROUTER_API_KEY" -H "Content-Type: application/json" -d '{"model":"meta/muse-ember-1.1","messages":[{"role":"user","content":"Say OK"}],"max_tokens":5}')
+          echo "chat_http: $code"
+          head -c 300 /tmp/or2.json; echo
+      - name: Python urllib chat call from the runner
+        env:
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+        run: |
+          python3 - <<'PYEOF'
+          import os, json, urllib.request, urllib.error
+          key = os.environ["OPENROUTER_API_KEY"]
+          body = json.dumps({"model":"meta/muse-ember-1.1","messages":[{"role":"user","content":"Say OK"}],"max_tokens":5}).encode()
+          req = urllib.request.Request("https://openrouter.ai/api/v1/chat/completions", data=body, method="POST",
+              headers={"Authorization": "Bearer " + key, "Content-Type": "application/json",
+                       "HTTP-Referer": "https://github.com/shippopotamuslabs/forge-reviewer", "X-Title": "Chomp"})
+          try:
+              with urllib.request.urlopen(req, timeout=60) as r:
+                  print("urllib_http:", r.status)
+          except urllib.error.HTTPError as e:
+              print("urllib_http:", e.code, e.read().decode()[:300])
+          PYEOF
