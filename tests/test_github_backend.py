@@ -327,37 +327,112 @@ def _resp_raw(text):
 
 
 class ForgeReviewThreadsTest(unittest.TestCase):
-    def _thread(self, tid, resolved, body, dbid=100):
-        return {
-            "id": tid,
-            "isResolved": resolved,
-            "comments": {"nodes": [
-                {"databaseId": dbid, "body": body, "path": "a.kt",
-                 "line": 1, "originalLine": 1}]},
-        }
+    MARKER = "<!-- chomp:consolidated-review -->"
 
-    def test_selects_open_marked_threads(self):
+    def _thread(self, tid, resolved, body, dbid=100, replies=()):
+        nodes = [{"databaseId": dbid, "body": body, "path": "a.kt",
+                  "line": 1, "originalLine": 1}]
+        for i, reply in enumerate(replies):
+            nodes.append({"databaseId": dbid + 100 + i, "body": reply,
+                          "path": "a.kt", "line": 1, "originalLine": 1})
+        return {"id": tid, "isResolved": resolved,
+                "comments": {"nodes": nodes}}
+
+    def _verdict(self, verdict, sha="359f1128"):
+        if verdict == "ADDRESSED":
+            return f"✅ Chomp verification at `{sha}`: **ADDRESSED**\n\nfixed"
+        return (f"⏳ Chomp verification at `{sha}`: "
+                f"**NOT_ADDRESSED** (still open)\n\nnot fixed")
+
+    def _collect(self, nodes):
         payload = {
             "repository": {"pullRequest": {"reviewThreads": {
                 "pageInfo": {"hasNextPage": False, "endCursor": None},
-                "nodes": [
-                    self._thread("T1", False,
-                                 "<!-- forge:consolidated-review -->", 11),
-                    self._thread("T2", True,
-                                 "<!-- forge:consolidated-review -->", 12),
-                    self._thread("T3", False, "human comment", 13),
-                ],
+                "nodes": nodes,
             }}},
         }
         original = backend.github_graphql
         backend.github_graphql = lambda *a, **k: payload
         try:
-            found = backend.get_forge_review_threads(API, REPO, "7", "TOK")
+            return backend.get_forge_review_threads(API, REPO, "7", "TOK")
         finally:
             backend.github_graphql = original
-        self.assertEqual(len(found), 1)
-        self.assertEqual(found[0]["id"], "T1")
+
+    def test_selects_open_marked_threads(self):
+        found = self._collect([
+            self._thread("T1", False,
+                         "<!-- forge:consolidated-review -->", 11),
+            self._thread("T2", True,
+                         "<!-- forge:consolidated-review -->", 12),
+            self._thread("T3", False, "human comment", 13),
+        ])
+        # T1 is open. T2 is resolved but never verified, so CHOMP-109
+        # includes it in the re-verification pass. T3 is not a Chomp
+        # thread and stays ignored.
+        self.assertEqual([t["id"] for t in found], ["T1", "T2"])
         self.assertEqual(found[0]["comment_id"], 11)
+        self.assertFalse(found[0]["is_resolved"])
+        self.assertTrue(found[1]["is_resolved"])
+
+    def test_resolved_not_addressed_threads_are_reverified(self):
+        # The cloud-agent-compute PR #111 shape (CHOMP-109): findings
+        # verified NOT_ADDRESSED, threads resolved by hand, then fixes
+        # pushed. Every one of those threads must come back for
+        # re-verification so the fix can earn an ADDRESSED verdict.
+        nodes = [
+            self._thread(f"T{i}", True, self.MARKER, 20 + i,
+                         replies=[self._verdict("NOT_ADDRESSED")])
+            for i in (5, 7, 8, 9, 10)
+        ]
+        found = self._collect(nodes)
+        self.assertEqual([t["id"] for t in found],
+                         ["T5", "T7", "T8", "T9", "T10"])
+        self.assertTrue(all(t["is_resolved"] for t in found))
+
+    def test_resolved_addressed_threads_are_not_reverified(self):
+        found = self._collect([
+            self._thread("T1", True, self.MARKER, 11,
+                         replies=[self._verdict("ADDRESSED")]),
+            # Latest verdict wins: NOT_ADDRESSED superseded by a later
+            # ADDRESSED is final too.
+            self._thread("T2", True, self.MARKER, 12,
+                         replies=[self._verdict("NOT_ADDRESSED"),
+                                  self._verdict("ADDRESSED", "4a614704")]),
+        ])
+        self.assertEqual(found, [])
+
+    def test_latest_verdict_wins_when_addressed_then_not_addressed(self):
+        found = self._collect([
+            self._thread("T1", True, self.MARKER, 11,
+                         replies=[self._verdict("ADDRESSED"),
+                                  self._verdict("NOT_ADDRESSED", "4a614704")]),
+        ])
+        self.assertEqual([t["id"] for t in found], ["T1"])
+
+    def test_open_not_addressed_still_reverified(self):
+        found = self._collect([
+            self._thread("T1", False, self.MARKER, 11,
+                         replies=[self._verdict("NOT_ADDRESSED")]),
+        ])
+        self.assertEqual([t["id"] for t in found], ["T1"])
+
+    def test_resolved_non_chomp_thread_ignored(self):
+        found = self._collect([
+            self._thread("T1", True, "human discussion", 11,
+                         replies=[self._verdict("NOT_ADDRESSED")]),
+        ])
+        self.assertEqual(found, [])
+
+    def test_quoted_verdict_is_not_a_verdict(self):
+        # A reply that merely quotes a verdict header mid-text carries
+        # no verdict of its own; the thread counts as unverified.
+        quoted = ("I saw this earlier:\n\n"
+                  + self._verdict("ADDRESSED"))
+        self.assertIsNone(backend.latest_chomp_verdict(
+            [{"body": "finding"}, {"body": quoted}]))
+        self.assertEqual(backend.latest_chomp_verdict(
+            [{"body": "finding"}, {"body": self._verdict("NOT_ADDRESSED")}]),
+            "NOT_ADDRESSED")
 
     def test_resolve_mutation_variables(self):
         captured = {}
