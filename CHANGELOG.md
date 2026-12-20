@@ -1,5 +1,11 @@
 # Changelog
 
+## v2.8.3 (2026-12-20)
+
+Fix: a resolved review thread no longer bypasses re-verification (CHOMP-109). On cloud-agent-compute PR #111, five findings were verified NOT_ADDRESSED, their threads were resolved by hand, and the fix push then verified nothing: `get_forge_review_threads` in `.forge/github_backend.py` dropped every resolved thread, so the run passed while the threads' latest verdicts still said NOT_ADDRESSED and the merge gate stayed stuck. Thread selection now parses each marked thread's verdict replies (the latest verdict header wins; a merely quoted header counts for nothing): open threads are collected as before, a resolved thread is collected again when its latest verdict is NOT_ADDRESSED or it was never verified, and a resolved thread whose latest verdict is ADDRESSED stays final and is not re-verified. A fix push on such a PR now earns its ADDRESSED verdicts with no manual reopening, and the @chomp fresh-review carry-over, which reads the same thread list after its verification pass, sees the same set. Regression tests reproduce the PR #111 shape and pin the addressed, open, and non-Chomp cases.
+
+Consumer action: bump the `uses:` pin to the v2.8.3 commit SHA (trailing comment `# v2.8.3`).
+
 ## v2.8.2 (2026-12-19)
 
 Fix: OpenRouter calls now attribute to the right place (CHOMP-107). The shared client in `.forge/openrouter_client.py` still sent the 1.x era `HTTP-Referer` naming the retired GitLab Stratum project, and OpenRouter labels activity by the referer domain, so every review — all of which run on GitHub Actions — appeared in the OpenRouter activity feed as "Gitlab". The referer now names this repo on GitHub. A regression test pins the attribution headers on the wire.
