@@ -1,7 +1,7 @@
 name: Live Smoke Diagnostic
 on:
   pull_request:
-    paths: [".github/workflows/live-smoke-diagnostic.yml"]
+    paths: [".github/workflows/live-smoke-diagnostic.yml", "agent/tests/live_smoke.rs"]
 permissions:
   contents: read
 jobs:
