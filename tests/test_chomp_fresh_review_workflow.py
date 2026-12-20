@@ -199,21 +199,46 @@ class MasterFreshBranchTest(unittest.TestCase):
         self.assertNotIn("--supersede", rest)
 
 
+def _job_block(text, job):
+    """Return one caller job's block from a documented caller snippet.
+
+    The block runs from the job's key to the next job key or the end
+    of the snippet (the README fence or the header's prose resuming).
+    """
+    start = text.index(job + ":")
+    ends = [len(text)]
+    for marker in ("chomp-guard:", "chomp-review:", "chomp-fresh-review:"):
+        at = text.find(marker, start + len(job) + 1)
+        if at != -1:
+            ends.append(at)
+    for marker in ("```", "The review job's comment path"):
+        at = text.find(marker, start)
+        if at != -1:
+            ends.append(at)
+    return text[start:min(ends)]
+
+
 class CallerSnippetTest(unittest.TestCase):
     """The caller shape is documented in both the README example and
     the reusable workflow's header comment, in each doc's style: a
-    secret-free guard job that vets the @chomp mention, and ONE review
-    job for both triggers, so the pin lives in exactly one place."""
+    secret-free guard job that vets the @chomp mention, and TWO
+    review jobs - one per trigger - sharing the same pin. The split
+    is load-bearing (CHOMP-110): the concurrency queue property is a
+    literal, and queue: max cannot coexist with
+    cancel-in-progress: true, so no single block can serve both
+    the FIFO pull_request path and the superseding comment path."""
 
     def _assert_snippet(self, text, ref):
         self.assertIn("chomp-guard:", text)
-        self.assertNotIn("chomp-fresh-review:", text)
+        self.assertIn("chomp-fresh-review:", text)
         self.assertEqual(
-            text.count("chomp-review.yml@"), 1,
-            "the caller must carry exactly one reusable-workflow pin")
-        self.assertIn(
-            "uses: shippopotamuslabs/chomp-reviewer/.github/workflows/"
-            "chomp-review.yml@%s" % ref, text)
+            text.count("chomp-review.yml@"), 2,
+            "both caller jobs must pin the reusable workflow")
+        self.assertEqual(
+            text.count(
+                "uses: shippopotamuslabs/chomp-reviewer/.github/"
+                "workflows/chomp-review.yml@%s" % ref), 2,
+            "both caller jobs must share the same pin")
         # Guard: event gate, bot exclusion, association allowlist,
         # anchored command, fork refusal - all before any secret.
         self.assertIn("if: github.event_name == 'issue_comment'", text)
@@ -224,41 +249,47 @@ class CallerSnippetTest(unittest.TestCase):
         self.assertIn('re.match(r"@chomp\\b", body)', text)
         self.assertIn("the PR head lives in", text)
         self.assertIn("never runs on a fork head", text)
-        # Single review job: folded guard covering both triggers,
-        # force/pr_number derived from the event.
+        # Two event-specific review jobs (CHOMP-110 split): each is
+        # gated on its own trigger, force/pr_number derived from the
+        # event, and both serialize in the same per-PR group.
         self.assertIn("needs: chomp-guard", text)
         self.assertIn("if: >-", text)
         self.assertIn("always() &&", text)
-        self.assertIn("github.event_name == 'pull_request' ||", text)
+        self.assertIn("github.event_name == 'pull_request'", text)
+        self.assertIn("github.event_name == 'issue_comment'", text)
         self.assertIn("needs.chomp-guard.outputs.fresh == 'true'", text)
         self.assertIn(
             "force_review: ${{ github.event_name == 'issue_comment' "
             "&& 'true' || '' }}", text)
-        self.assertIn(
-            "group: chomp-review-${{ github.event.pull_request.number "
-            "|| github.event.issue.number }}", text)
-        self.assertIn(
-            "cancel-in-progress: ${{ github.event_name == "
-            "'issue_comment' }}", text)
         self.assertIn("pr_number: ${{ github.event.issue.number }}", text)
-        # CHOMP-110 regression: the caller concurrency block must not
-        # carry a queue property. GitHub rejects queue: max combined
-        # with cancel-in-progress: true as a workflow validation
-        # error, and the expression above evaluates to true exactly
-        # on issue_comment - an approved @chomp run (enclave run
-        # 50660064915) failed at job scheduling, the review job was
-        # never created, and @chomp fresh reviews never worked live.
-        # FIFO queuing belongs to the reusable workflow's own job
-        # group (cancel-in-progress: false + queue: max).
-        job_at = text.index("chomp-review:")
-        block_start = text.index("concurrency:", job_at)
-        block_end = text.index("uses:", block_start)
-        block = text[block_start:block_end]
-        self.assertIn("cancel-in-progress:", block)
+        group = ("group: chomp-review-${{ github.event.pull_request."
+                 "number || github.event.issue.number }}")
+        pr_job = _job_block(text, "chomp-review")
+        fresh_job = _job_block(text, "chomp-fresh-review")
+        self.assertIn(group, pr_job)
+        self.assertIn(group, fresh_job)
+        # pull_request path: FIFO queuing is retained. queue: max is
+        # valid here because cancel-in-progress is the literal false.
+        self.assertIn("cancel-in-progress: false", pr_job)
+        self.assertIn("queue: max", pr_job)
+        self.assertNotIn("cancel-in-progress: true", pr_job)
+        # issue_comment path: cancel-in-progress: true and NO queue
+        # property at all. GitHub requires queue to be a literal and
+        # rejects queue: max with cancel-in-progress: true as a
+        # workflow validation error - the original single-job shape
+        # (queue: max beside a cancel expression that is true exactly
+        # on issue_comment) failed at job scheduling on every
+        # approved @chomp run (enclave run 50660064915): the review
+        # job was never created and @chomp never worked live. The
+        # unconditional-removal shape is equally wrong: it drops
+        # FIFO queuing from the pull_request path, whose pending
+        # runs are then replaced instead of verified in turn.
+        self.assertIn("cancel-in-progress: true", fresh_job)
         self.assertNotIn(
-            "queue:", block,
-            "caller concurrency must not set queue: GitHub rejects "
+            "queue:", fresh_job,
+            "the fresh-review job must not set queue: GitHub rejects "
             "queue: max with cancel-in-progress: true (CHOMP-110)")
+        self.assertNotIn("cancel-in-progress: false", fresh_job)
 
     def test_readme_caller_snippet(self):
         self._assert_snippet(_read(README), "<sha> # v2.8.1")

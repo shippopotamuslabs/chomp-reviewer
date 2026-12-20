@@ -79,43 +79,64 @@ name: Chomp Review
 #                 fh.write("fresh=true\n")
 #             PY
 #
-#     # One caller job for both triggers, so the pin below is the only
-#     # one: pull_request events review (and later pushes verify) as
-#     # always; issue_comment events run only when the guard approved
-#     # the mention, and then as a forced fresh review of that PR. The
-#     # job's concurrency group serializes runs per PR: pushes queue
-#     # behind the in-flight review, while a fresh-review comment
-#     # supersedes it - a forced review asks for a new review now, so
-#     # the stale run is cancelled instead of also running to
-#     # completion. The reusable workflow's own group, keyed the same
-#     # way, is the backstop for callers that omit one. The reusable
-#     # workflow also re-checks the head's provenance on a forced
-#     # review, so no caller shape can aim one at a fork.
-#     # The caller block carries NO queue property (CHOMP-110):
-#     # GitHub rejects the combination of queue: max with
-#     # cancel-in-progress: true as a workflow validation error, and
-#     # the expression above evaluates to true exactly on the
-#     # issue_comment path - an approved @chomp run failed at job
+#     # Two caller jobs, one per trigger, sharing the same pin:
+#     # pull_request events review (and later pushes verify) as always;
+#     # issue_comment events run only when the guard approved the
+#     # mention, and then as a forced fresh review of that PR. The jobs
+#     # are split because their concurrency settings cannot coexist in
+#     # one block (CHOMP-110): GitHub requires the concurrency queue
+#     # property to be a literal, and it rejects queue: max combined
+#     # with cancel-in-progress: true as a workflow validation error.
+#     # The pull_request job keeps queue: max with
+#     # cancel-in-progress: false, so pushes queue FIFO behind the
+#     # in-flight review and every head gets its verify pass. The
+#     # fresh-review job sets cancel-in-progress: true with NO queue
+#     # property, so an approved mention supersedes the in-flight run
+#     # instead of queueing behind it - and the job actually starts:
+#     # the previous single-job shape carried queue: max beside a
+#     # cancel expression that evaluates to true exactly on
+#     # issue_comment, so every approved @chomp run failed at job
 #     # scheduling, the review job was never created, and the run
-#     # concluded failure with no annotation. FIFO queuing lives in
-#     # the reusable workflow's own job group (cancel-in-progress:
-#     # false + queue: max, a valid combination), not here.
+#     # concluded failure with no annotation. Both jobs use the same
+#     # concurrency group, so the two paths still serialize against
+#     # each other per PR. The reusable workflow also re-checks the
+#     # head's provenance on a forced review, so no caller shape can
+#     # aim one at a fork.
+#
 #     chomp-review:
 #       needs: chomp-guard
 #       if: >-
 #         always() &&
-#         (github.event_name == 'pull_request' ||
-#         needs.chomp-guard.outputs.fresh == 'true')
+#         github.event_name == 'pull_request'
 #       concurrency:
 #         group: chomp-review-${{ github.event.pull_request.number || github.event.issue.number }}
-#         cancel-in-progress: ${{ github.event_name == 'issue_comment' }}
+#         cancel-in-progress: false
+#         queue: max
 #       uses: shippopotamuslabs/chomp-reviewer/.github/workflows/chomp-review.yml@<sha> # vX.Y.Z
 #       with:
 #         chomp_agent: "on"
 #         force_review: ${{ github.event_name == 'issue_comment' && 'true' || '' }}
 #         pr_number: ${{ github.event.issue.number }}
 #       secrets:
-#         OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+#         OPENROUTER_API_KEY: <redacted>
+#         CHOMP_APP_PRIVATE_KEY: ${{ secrets.CHOMP_APP_PRIVATE_KEY }}
+#
+#     chomp-fresh-review:
+#       needs: chomp-guard
+#       if: >-
+#         always() &&
+#         github.event_name == 'issue_comment' &&
+#         needs.chomp-guard.outputs.fresh == 'true'
+#       concurrency:
+#         group: chomp-review-${{ github.event.pull_request.number || github.event.issue.number }}
+#         cancel-in-progress: true
+#       uses: shippopotamuslabs/chomp-reviewer/.github/workflows/chomp-review.yml@<sha> # vX.Y.Z
+#       with:
+#         chomp_agent: "on"
+#         force_review: ${{ github.event_name == 'issue_comment' && 'true' || '' }}
+#         pr_number: ${{ github.event.issue.number }}
+#       secrets:
+#         OPENROUTER_API_KEY: <redacted>
 #         CHOMP_APP_PRIVATE_KEY: ${{ secrets.CHOMP_APP_PRIVATE_KEY }}
 # The review job's comment path (CHOMP-106) is the @chomp mention:
 # an owner, member, or collaborator whose comment on an open PR
