@@ -18,6 +18,7 @@ Stdlib only, like the rest of .forge/.
 """
 import json
 import os
+import re
 import sys
 import urllib.request
 import urllib.error
@@ -399,16 +400,48 @@ mutation($threadId: ID!) {
 """
 
 
+# A verdict reply's header, as verify.py's build_verdict_reply writes it:
+# "✅ Chomp verification at `<sha>`: **ADDRESSED**" or the NOT_ADDRESSED
+# form with the ⏳ badge. Reviews from before the rename used the Forge
+# name. Only a comment that STARTS with this header counts as a verdict:
+# a human quoting a verdict in a reply must not flip a thread's state.
+VERDICT_HEADER_RE = re.compile(
+    r"^(?:✅|⏳)\s+(?:Chomp|Forge) verification at `[^`]+`:\s+"
+    r"\*\*(ADDRESSED|NOT_ADDRESSED)\*\*")
+
+
+def latest_chomp_verdict(comments):
+    """Return the latest Chomp verdict in a thread's comments.
+
+    Scans every comment after the finding itself, in order, and returns
+    the verdict named by the last verdict header found: "ADDRESSED",
+    "NOT_ADDRESSED", or None when no verdict has been posted yet.
+    """
+    verdict = None
+    for comment in comments or []:
+        body = (comment or {}).get("body") or ""
+        m = VERDICT_HEADER_RE.match(body.strip())
+        if m:
+            verdict = m.group(1)
+    return verdict
+
+
 def get_forge_review_threads(api_url, repo, number, token):
-    """Collect open Chomp review threads for verify.
+    """Collect Chomp review threads for verify.
 
     Mirrors verify.py's get_forge_discussions selection: threads whose
     first comment carries a consolidated-review marker (chomp:, or the
-    legacy forge: marker from before the rename) and that
-    are not resolved. Returns dicts {"id", "comment_id", "body",
-    "comments"} where id is the GraphQL thread node ID (needed for
-    resolution) and comment_id is the REST database ID of the first
-    comment (needed for verdict replies).
+    legacy forge: marker from before the rename). Open threads are
+    always collected. A RESOLVED thread is collected too when its
+    latest Chomp verdict is not ADDRESSED — NOT_ADDRESSED or never
+    verified (CHOMP-109): resolving a thread must not bypass
+    re-verification, or a fix push earns no ADDRESSED verdict and the
+    merge gate stays stuck on the stale NOT_ADDRESSED comment. A
+    resolved thread whose latest verdict IS ADDRESSED is final and is
+    not re-verified. Returns dicts {"id", "comment_id", "body",
+    "comments", "is_resolved"} where id is the GraphQL thread node ID
+    (needed for resolution) and comment_id is the REST database ID of
+    the first comment (needed for verdict replies).
     """
     owner, name = repo.split("/", 1)
     threads = []
@@ -426,8 +459,6 @@ def get_forge_review_threads(api_url, repo, number, token):
 
     forge_open = []
     for thread in threads:
-        if thread.get("isResolved"):
-            continue
         comments = (thread.get("comments") or {}).get("nodes") or []
         if not comments:
             continue
@@ -435,11 +466,15 @@ def get_forge_review_threads(api_url, repo, number, token):
         if not any(m in first_body for m in
                    ("chomp:consolidated-review", "forge:consolidated-review")):
             continue
+        resolved = bool(thread.get("isResolved"))
+        if resolved and latest_chomp_verdict(comments[1:]) == "ADDRESSED":
+            continue
         forge_open.append({
             "id": thread["id"],
             "comment_id": comments[0].get("databaseId"),
             "body": first_body,
             "comments": comments,
+            "is_resolved": resolved,
         })
     return forge_open
 
