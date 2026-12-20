@@ -147,6 +147,23 @@ def _post_chat_completion(api_key, data):
                 "X-Title": "Chomp Code Reviewer",
             },
         )
+        # CHOMP-DEBUG (diagnostic build, do not ship): dump the exact
+        # request shape; key shown as length + head + tail only.
+        import sys as _sys
+        print(
+            "CHOMP-DEBUG python-client POST %s auth_len=%d auth_head=%r "
+            "auth_tail=%r auth_has_whitespace=%s body=%s"
+            % (
+                url,
+                len(api_key),
+                api_key[:12],
+                api_key[-4:],
+                any(c.isspace() for c in api_key),
+                json.dumps(data),
+            ),
+            file=_sys.stderr,
+            flush=True,
+        )
         try:
             with urllib.request.urlopen(req, timeout=300) as resp:
                 return json.load(resp)

@@ -510,6 +510,24 @@ fn build_invocation(
 
     env.extend(extra_env.iter().cloned());
 
+    // CHOMP-DEBUG (diagnostic build, do not ship): dump the credential
+    // form handed to the PR-Agent subprocess (length + head + tail).
+    for (name, value) in &env {
+        if name == "OPENROUTER__KEY" || name == "CONFIG__MODEL" {
+            let head: String = value.chars().take(12).collect();
+            let tail: String = {
+                let chars: Vec<char> = value.chars().collect();
+                let start = chars.len().saturating_sub(4);
+                chars[start..].iter().collect()
+            };
+            eprintln!(
+                "CHOMP-DEBUG pr-agent env {name} len={} head={head:?} tail={tail:?} has_whitespace={}",
+                value.len(),
+                value.chars().any(|c| c.is_whitespace()),
+            );
+        }
+    }
+
     // An empty render (zero-entry snapshot) carries no artifact: pass
     // the map through anyway when non-empty (upstream truncates past
     // its own max_artifact_size=50000; no second truncation here).

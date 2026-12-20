@@ -168,6 +168,22 @@ impl OpenRouterTransport {
             TransportError::Render(format!("rendered body does not serialize: {error}"))
         })?;
         let url = format!("{}/chat/completions", self.base_url);
+        // CHOMP-DEBUG (diagnostic build, do not ship): dump the exact
+        // request shape so a failing run can be compared byte-for-byte
+        // with a healthy one. The key is shown as length + head + tail
+        // only; the full body is printed.
+        let key_head: String = self.api_key.chars().take(12).collect();
+        let key_tail: String = {
+            let chars: Vec<char> = self.api_key.chars().collect();
+            let start = chars.len().saturating_sub(4);
+            chars[start..].iter().collect()
+        };
+        eprintln!(
+            "CHOMP-DEBUG transport POST {url} auth_len={} auth_head={key_head:?} auth_tail={key_tail:?} auth_has_whitespace={} auth_has_non_ascii={} body={body}",
+            self.api_key.len(),
+            self.api_key.chars().any(|c| c.is_whitespace()),
+            self.api_key.chars().any(|c| !c.is_ascii()),
+        );
         let mut response = self
             .agent
             .post(&url)
@@ -203,6 +219,7 @@ impl OpenRouterTransport {
             }
         };
         if !(200..300).contains(&status) {
+            eprintln!("CHOMP-DEBUG transport HTTP {status} full_error_body={text}");
             return Err(TransportError::Http {
                 status,
                 body: truncate_error_body(text),
