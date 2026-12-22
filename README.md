@@ -240,7 +240,7 @@ The model and the reasoning effort are runtime settings (CHOMP-105), resolved in
 
 1. The caller's `model` / `reasoning_effort` workflow inputs, when set.
 2. The `CHOMP_MODEL` / `CHOMP_REASONING_EFFORT` GitHub Actions variables. In a reusable workflow, variables resolve against the caller repo, and an organization-level variable reaches every repo in the org — so setting `CHOMP_MODEL` once at the org level changes the review model for every consumer at once.
-3. Nothing behind them for the model: if neither level names one, the run fails with a clear error before any OpenRouter call (CHOMP-107 — there is no compiled-in default model; an unconfigured caller once silently reviewed on a hard-coded slug and burned credit on the wrong model). The reasoning effort alone keeps a compiled-in default (`max`).
+3. Nothing behind them for the model: if neither level names one, the run fails with a clear error before any OpenRouter call (CHOMP-107 — there is no compiled-in default model; an unconfigured caller once silently reviewed on a hard-coded slug and burned credit on the wrong model). The producer/synthesis reasoning effort alone keeps a compiled-in default (`max`). The batched verification call is the exception: it reads `CHOMP_VERIFY_REASONING_EFFORT` (workflow input `verify_reasoning_effort`) and fails closed when unset — it never falls back to `max` (CHOMP-116).
 
 Changing either variable takes effect on the next review run. No chomp-reviewer release and no consumer pin bump is needed. One coupling to know: the output cap (`MAX_TOKENS`) stays in code because it is derived from the model, so a variable-driven swap to a model with a different output maximum still needs a code check that the cap fits the new model.
 
@@ -289,7 +289,8 @@ Every adopter-visible setting on the 2.0 path, defaults verified against the shi
 |---------|----------------|--------|---------|
 | `forge_agent` | `off` | workflow input | `off`: 1.x behavior. `on`: 2.0 runs and posts. `shadow`: 2.0 runs, 1.x posts, 2.0 findings + decision log upload as artifacts. |
 | `model` | *(none — required)* | workflow input, else `CHOMP_MODEL` Actions variable | Review model for every 2.0 session and for PR-Agent. The `openrouter/` prefix is stripped before direct API calls. Per-lens model overrides are not implemented. |
-| `reasoning_effort` | `max` | workflow input, else `CHOMP_REASONING_EFFORT` Actions variable, else default | Reasoning effort sent on every model call, on both the 2.0 and 1.x paths and for PR-Agent. |
+| `reasoning_effort` | `max` | workflow input, else `CHOMP_REASONING_EFFORT` Actions variable, else default | Producer/synthesis reasoning effort on both the 2.0 and 1.x paths and for PR-Agent. Verification uses `verify_reasoning_effort` instead. |
+| `verify_reasoning_effort` | *(none — required for verify)* | workflow input, else `CHOMP_VERIFY_REASONING_EFFORT` Actions variable | Reasoning effort for the batched verification call. No default: verification fails closed when unset (CHOMP-116). |
 | `pr_agent_version` | `0.49.0` | workflow input | PR-Agent version installed unmodified from PyPI. |
 | `max_diff_lines` | `2000` | workflow input | Largest PR diff Chomp will review, in changed lines (additions + deletions). A bigger PR gets the consolidated review posted with a single size verdict and the review job fails; no producers run. |
 | `forge_ref` | (empty) | caller (pinned per repo) | Forge ref the workflow checks out and builds `chomp` from. Empty (the shipped default since v2.7.6) resolves to the commit of the workflow version the caller pinned in `uses:`. For 2.0 it must contain the Rust host. |
