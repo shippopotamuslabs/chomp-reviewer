@@ -256,7 +256,7 @@ Install the local-review skill outside this repo with one line:
 curl -fsSL https://raw.githubusercontent.com/shippopotamuslabs/chomp-reviewer/main/skills/chomp-local/install.sh | bash
 ```
 
-The installer writes `SKILL.md` plus `prompts/correctness.md`, `prompts/structure.md`, and `prompts/contract.md` into the destination you pick (default `~/.agents/skills/chomp-local`). Its PR-Agent-prompt stage needs the `pr_agent` package: run `python3 -m pip install pr-agent` if the installer warns it is missing. Restart your agent session afterward.
+The installer writes `SKILL.md` plus `prompts/correctness.md`, `prompts/structure.md`, and `prompts/contract.md` into the destination you pick (default `~/.agents/skills/chomp-local`). The installer also installs the pinned `pr_agent` prompt template (`pr_agent/pr_reviewer_prompts.toml`, qodo-ai/pr-agent v0.46.0, MIT), so no pip install is needed. Restart your agent session afterward.
 
 ## Your own Chomp app
 
