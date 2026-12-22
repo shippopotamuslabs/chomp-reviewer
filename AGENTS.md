@@ -121,13 +121,13 @@ Format:
     type(scope): imperative subject (KEY-123)
 
 - type - feat, fix, polish, chore, docs, refactor, test, ci, build,
-  perf, style. Types mirror the Linear type labels (feature -> feat,
+  perf, style. Types mirror the Plane type labels (feature -> feat,
   bug -> fix).
 - scope - the area the change touches, lowercase: a module, layer, or
   surface.
 - subject - imperative mood, lowercase, no trailing period:
   "add linear progression", not "adds" or "added".
-- (KEY-123) - the Linear ticket key in parentheses at the end, when
+- (KEY-123) - the Plane ticket key in parentheses at the end, when
   the work has a ticket. Branch names stay the primary ticket link
   (name the branch after the key); the title key is the backup the
   cascade reads second.
