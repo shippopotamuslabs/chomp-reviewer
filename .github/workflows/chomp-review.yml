@@ -231,6 +231,10 @@ on:
         description: "Reasoning effort override (empty = CHOMP_REASONING_EFFORT variable, else Chomp default)"
         type: string
         default: ""
+      verify_reasoning_effort:
+        description: "Verification reasoning effort (empty = CHOMP_VERIFY_REASONING_EFFORT variable; required for verify runs — verification fails closed when unset, no default)"
+        type: string
+        default: ""
       pr_agent_version:
         description: "Pinned PR-Agent version (installed unmodified from PyPI)"
         type: string
@@ -314,12 +318,17 @@ jobs:
           # swap becomes a settings change - no release, no pin
           # bump. CHOMP-107: there is no code default behind this
           # resolution. A model empty at both levels fails the run
-          # here, before any OpenRouter call; the reasoning effort
-          # still falls back to its code default when empty.
+          # here, before any OpenRouter call; the producer/synthesis
+          # reasoning effort still falls back to its code default when
+          # empty, but the verification effort has no code default:
+          # an empty verify effort reaches verify.py and fails closed
+          # there (CHOMP-116).
           MODEL_INPUT: ${{ inputs.model }}
           MODEL_VAR: ${{ vars.CHOMP_MODEL }}
           REASONING_INPUT: ${{ inputs.reasoning_effort }}
           REASONING_VAR: ${{ vars.CHOMP_REASONING_EFFORT }}
+          VERIFY_REASONING_INPUT: ${{ inputs.verify_reasoning_effort }}
+          VERIFY_REASONING_VAR: ${{ vars.CHOMP_VERIFY_REASONING_EFFORT }}
         run: |
           ref="${CHOMP_REF:-${FORGE_REF:-$OWN_WORKFLOW_SHA}}"
           echo "Chomp scripts checkout ref: $ref"
@@ -334,6 +343,7 @@ jobs:
             echo "agent=${CHOMP_AGENT:-$FORGE_AGENT}"
             echo "model=$resolved_model"
             echo "reasoning_effort=${REASONING_INPUT:-$REASONING_VAR}"
+            echo "verify_reasoning_effort=${VERIFY_REASONING_INPUT:-$VERIFY_REASONING_VAR}"
           } >> "$GITHUB_OUTPUT"
 
       - name: Mint Chomp app token
@@ -738,6 +748,7 @@ jobs:
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
           FORGE_MODEL: ${{ steps.cfg.outputs.model }}
           CHOMP_REASONING_EFFORT: ${{ steps.cfg.outputs.reasoning_effort }}
+          CHOMP_VERIFY_REASONING_EFFORT: ${{ steps.cfg.outputs.verify_reasoning_effort }}
           PR_NUMBER: ${{ steps.prctx.outputs.number }}
           HEAD_SHA: ${{ steps.prctx.outputs.head_sha }}
           FRESH: ${{ steps.marker_recheck.outputs.fresh }}
