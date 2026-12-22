@@ -1,5 +1,13 @@
 # Changelog
 
+## v2.8.4 (2026-12-22)
+
+Change: ticket fetch reads Plane (CHOMP-114). `.forge/ticket.py` `fetch_linear` is replaced by `fetch_plane` against `api.plane.so` workspace `shippopotamus-labs` with `X-API-Key` from `PLANE_API_KEY`; the provider is renamed `linear` -> `plane` in extraction and the artifact. The artifact shape is unchanged (title/url/state/labels/parent/description), plus work-item comments appended to the description; HTML is stripped to text.
+
+Fail-soft behavior is unchanged and stricter about logging: a missing `PLANE_API_KEY`, an unknown project, an unknown `sequence_id`, or an API failure logs a WARNING and the review runs without ticket context. Linear-era keys on old PRs whose numbers changed in migration degrade the same way and never block a review. The reusable workflow secret `LINEAR_API_KEY` is replaced by `PLANE_API_KEY` (declaration, ticket step, PR-Agent forward). Note the range-review filer and `linear-release` still use `LINEAR_API_KEY` (unchanged).
+
+Consumer action: in each consumer `.github/workflows/chomp.yml` swap the `LINEAR_API_KEY` passthrough to `PLANE_API_KEY` and bump the Chomp pin to v2.8.4 in the same change (enclave, stratum, bloviate, cloud-agent-compute, agent_core, shippopotamus-labs-site).
+
 ## v2.8.3 (2026-12-20)
 
 Fix: a resolved review thread no longer bypasses re-verification (CHOMP-109). On cloud-agent-compute PR #111, five findings were verified NOT_ADDRESSED, their threads were resolved by hand, and the fix push then verified nothing: `get_forge_review_threads` in `.forge/github_backend.py` dropped every resolved thread, so the run passed while the threads' latest verdicts still said NOT_ADDRESSED and the merge gate stayed stuck. Thread selection now parses each marked thread's verdict replies (the latest verdict header wins; a merely quoted header counts for nothing): open threads are collected as before, a resolved thread is collected again when its latest verdict is NOT_ADDRESSED or it was never verified, and a resolved thread whose latest verdict is ADDRESSED stays final and is not re-verified. A fix push on such a PR now earns its ADDRESSED verdicts with no manual reopening, and the @chomp fresh-review carry-over, which reads the same thread list after its verification pass, sees the same set. Regression tests reproduce the PR #111 shape and pin the addressed, open, and non-Chomp cases.
