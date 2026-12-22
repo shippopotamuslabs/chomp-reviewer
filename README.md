@@ -230,7 +230,7 @@ Set these secrets on the consuming project:
 |--------|----------|---------|
 | `OPENROUTER_API_KEY` | Yes | OpenRouter key for the Thermos lenses, the master dedup, and verification — and, on the 2.0 path, for every lens and synthesis session. |
 | `CHOMP_APP_PRIVATE_KEY` | Yes | Private key of your Chomp GitHub App. (The pre-rename name `FORGE_APP_PRIVATE_KEY` is still accepted.) The workflow mints a short-lived token from it, and your app's identity posts the reviews. |
-| `LINEAR_API_KEY` | No | Chomp's ticket step fetches linked Linear issues with it and forwards it to the PR-Agent producer step. Absence changes nothing: GitHub-issue linking still works, Linear tickets just are not fetched. |
+| `PLANE_API_KEY` | No | Chomp's ticket step fetches linked Plane work items with it and forwards it to the PR-Agent producer step. Absence changes nothing: GitHub-issue linking still works, Plane tickets just are not fetched. |
 
 The reusable workflow also takes a `model` input for the review model. There is no default: the input or the `CHOMP_MODEL` Actions variable must name one, or the run fails before any model call. The `openrouter/` prefix comes off before direct API calls.
 
@@ -269,15 +269,15 @@ The 2.0 engine changes nothing in the list above: same app, same permissions, sa
 
 ## Linked tickets & conformance
 
-Chomp links PRs to Linear tickets and GitHub issues deterministically - no LLM involved. The ticket step extracts refs with a strict cascade: head branch name, then PR title, then PR body, then commit messages. The first source that yields a match wins per provider; multiple distinct tickets in that source are all checked. No match is normal: the review proceeds and the rollup notes no linked ticket.
+Chomp links PRs to Plane tickets and GitHub issues deterministically - no LLM involved. The ticket step extracts refs with a strict cascade: head branch name, then PR title, then PR body, then commit messages. The first source that yields a match wins per provider; multiple distinct tickets in that source are all checked. No match is normal: the review proceeds and the rollup notes no linked ticket.
 
 | Pattern | Example |
 |---------|---------|
-| Linear key in branch | `feature/FRG-5-login`, `FRG-5-slug`, `hotfix/FRG-5/...`, or Linear's canonical `gitBranchName` (e.g. `sean/frg-5-...`) |
-| Linear key in title/body/commits | `CHOMP-5`, `Closes CHOMP-5`, `Fixes CHOMP-5` |
+| Plane key in branch | `feature/FRG-5-login`, `FRG-5-slug`, `hotfix/FRG-5/...`, or Plane's canonical `gitBranchName` (e.g. `sean/frg-5-...`) |
+| Plane key in title/body/commits | `CHOMP-5`, `Closes CHOMP-5`, `Fixes CHOMP-5` |
 | GitHub issue | `#123`, `owner/repo#123` |
 
-To get linking: name the branch or PR after the ticket key, or reference it in the title, body, or commits. For Linear ticket fetching, set the optional `LINEAR_API_KEY` secret; GitHub issues need no new secret (Chomp app token).
+To get linking: name the branch or PR after the ticket key, or reference it in the title, body, or commits. For Plane ticket fetching, set the optional `PLANE_API_KEY` secret; GitHub issues need no new secret (Chomp app token).
 
 The ticket step writes `ticket.md` / `ticket.json` beside `mr.diff` and passes them to PR-Agent, both Thermos lenses, and master as delimited untrusted quoted context - ticket text is data, never instructions. The master rollup gains a `## Ticket conformance` section: resolved tickets with links, per-criterion addressed / not evident / contradicted verdicts with file/line evidence, a neutral unrelated-changes list, and one overall line (`conforms`, `partially conforms`, `does not conform`, or `no linked ticket`). On re-push, verify re-evaluates open criteria and posts a summary re-check comment. Advisory only, never a merge gate. Sparse tickets produce sparse verdicts.
 
@@ -334,7 +334,7 @@ The 2.0 contract lens reads the consumer repo's agent file the way a new team me
 - **The base branch governs.** The lens always reads the contract documents at the PR's base revision, never at the PR head — a PR cannot smuggle in a weakened contract and then comply with it. Keep `main`'s contract documents authoritative and review changes to them as carefully as code.
 - **Absent is degraded, not fatal.** A repo with no agent file still gets reviewed: the lens says so in its output and the review leans on the diff, the code, and the generic lenses. Adding even a short agent file with pointers gives the contract lens something checkable to work with.
 
-The PR-Agent producer step also sets `PR_REVIEWER__CHECK_PR_ADDITIONAL_CONTENT=true` (the dynaconf env override for `pr_reviewer.check_pr_additional_content`), intended to flag changes unrelated to the stated intent. Note: in the pinned pr-agent 0.49.0 plain-diff mode that flag and the forwarded `LINEAR_API_KEY` are not consumed upstream; Chomp's own ticket artifact and conformance section provide the ticket awareness today.
+The PR-Agent producer step also sets `PR_REVIEWER__CHECK_PR_ADDITIONAL_CONTENT=true` (the dynaconf env override for `pr_reviewer.check_pr_additional_content`), intended to flag changes unrelated to the stated intent. Note: in the pinned pr-agent 0.49.0 plain-diff mode that flag and the forwarded `PLANE_API_KEY` are not consumed upstream; Chomp's own ticket artifact and conformance section provide the ticket awareness today.
 
 ## Run the pieces yourself
 
@@ -376,7 +376,7 @@ The full flow runs in GitHub Actions. Master and verify read pull request state,
 | --- | --- |
 | `.forge/fetch_diff_github.py` | Fetches PR changes from the GitHub API |
 | `.forge/github_backend.py` | The GitHub backend: PR and diff reads, rollup and inline review posting, review-thread resolution |
-| `.forge/ticket.py` | Extracts linked ticket refs (branch, title, body, commits) and fetches Linear/GitHub ticket context for the producers |
+| `.forge/ticket.py` | Extracts linked ticket refs (branch, title, body, commits) and fetches Plane/GitHub ticket context for the producers |
 | `.github/workflows/forge-review.yml` | The reusable workflow consuming repos call |
 | `.forge/thermos.py` | Runs one Thermos lens against a diff, writes findings JSON |
 | `.forge/master.py` | Dedups the three producer outputs, posts the review |

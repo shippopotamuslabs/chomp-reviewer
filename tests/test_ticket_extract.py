@@ -30,20 +30,20 @@ def _keys(items):
 class CascadeLevelTest(unittest.TestCase):
     def test_branch_level(self):
         got = ticket.extract_tickets("feature/STR-123", "", "", [])
-        self.assertEqual(_keys(got), [("linear", "STR-123", "branch")])
+        self.assertEqual(_keys(got), [("plane", "STR-123", "branch")])
 
     def test_title_level(self):
         got = ticket.extract_tickets("main", "Fix STR-123 broke", "", [])
-        self.assertEqual(_keys(got), [("linear", "STR-123", "title")])
+        self.assertEqual(_keys(got), [("plane", "STR-123", "title")])
 
     def test_body_level(self):
         got = ticket.extract_tickets("main", "", "see STR-123 here", [])
-        self.assertEqual(_keys(got), [("linear", "STR-123", "body")])
+        self.assertEqual(_keys(got), [("plane", "STR-123", "body")])
 
     def test_commits_level(self):
         got = ticket.extract_tickets("main", "", "",
                                      ["wip", "fix STR-123 oops"])
-        self.assertEqual(_keys(got), [("linear", "STR-123", "commits")])
+        self.assertEqual(_keys(got), [("plane", "STR-123", "commits")])
 
 
 class BranchPatternTest(unittest.TestCase):
@@ -59,23 +59,23 @@ class BranchPatternTest(unittest.TestCase):
         got = ticket.extract_tickets("sean/frg-5-wire-ticket-extract",
                                      "", "", [])
         self.assertEqual([t["key"] for t in got], ["FRG-5"])
-        self.assertEqual(got[0]["provider"], "linear")
+        self.assertEqual(got[0]["provider"], "plane")
 
 
 class PrecedenceTest(unittest.TestCase):
     def test_branch_beats_title_same_provider(self):
         got = ticket.extract_tickets("feature/STR-123", "Fixes STR-999",
                                      "", [])
-        self.assertEqual(_keys(got), [("linear", "STR-123", "branch")])
+        self.assertEqual(_keys(got), [("plane", "STR-123", "branch")])
 
     def test_title_beats_body_same_provider(self):
         got = ticket.extract_tickets("main", "STR-1", "STR-2", [])
-        self.assertEqual(_keys(got), [("linear", "STR-1", "title")])
+        self.assertEqual(_keys(got), [("plane", "STR-1", "title")])
 
     def test_per_provider_winners_combine(self):
-        # Linear wins at title, github wins at body: both kept.
+        # Plane wins at title, github wins at body: both kept.
         got = ticket.extract_tickets("main", "STR-7", "fixes #42", [])
-        self.assertEqual(_keys(got), [("linear", "STR-7", "title"),
+        self.assertEqual(_keys(got), [("plane", "STR-7", "title"),
                                       ("github", "#42", "body")])
 
 
@@ -113,12 +113,12 @@ class GitHubTest(unittest.TestCase):
                              msg=word)
 
 
-class ClosesLinearTest(unittest.TestCase):
-    def test_closes_linear_key(self):
+class ClosesPlaneTest(unittest.TestCase):
+    def test_closes_plane_key(self):
         got = ticket.extract_tickets("main", "", "Closes STR-123", [])
         self.assertEqual([t["key"] for t in got], ["STR-123"])
 
-    def test_fixes_linear_key(self):
+    def test_fixes_plane_key(self):
         got = ticket.extract_tickets("main", "", "Fixes FRG-5", [])
         self.assertEqual([t["key"] for t in got], ["FRG-5"])
 
@@ -149,7 +149,7 @@ class HelperAndCliTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 0)
         data = json.loads(proc.stdout)
         self.assertEqual([(t["provider"], t["key"]) for t in data],
-                         [("linear", "STR-123")])
+                         [("plane", "STR-123")])
 
 
 if __name__ == "__main__":
