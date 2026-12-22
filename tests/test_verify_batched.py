@@ -71,12 +71,36 @@ class _FakeUrlopen:
 VERDICT_OK = '{"verdicts": [{"id": "d1", "verdict": "ADDRESSED", "reason": "done"}]}'
 
 class BatchedCallTest(unittest.TestCase):
-    def _run(self, fake, effort="high"):
-        tool = verify.FetchDiffTool(DIFF, CHANGED)
+    def _run(self, fake, fetcher=None, effort="high"):
+        tool = verify.FetchDiffTool(DIFF, CHANGED,
+                                    content_fetcher=fetcher)
         with mock.patch.object(client.urllib.request, "urlopen", fake):
             return client.call_openrouter_with_tools(
                 "KEY", "model", "prompt", [verify.FETCH_DIFF_TOOL], tool,
                 reasoning_effort=effort)
+
+    def test_t1_added_then_removed_via_content_fetch(self):
+        calls = []
+
+        def fetcher(path):
+            calls.append(path)
+            return ("present", "class Widget { void ok() {} } // CLEAN-FINAL")
+
+        fake = _FakeUrlopen([
+            _tool_call({"path": CITED, "mode": "content"}),
+            _content(VERDICT_OK)])
+        response = self._run(fake, fetcher)
+        self.assertEqual(calls, [CITED])
+        self.assertIn("CLEAN-FINAL", fake.tool_content())
+        self.assertEqual(response, VERDICT_OK)
+
+    def test_t2_fix_outside_cited_file_via_diff_fetch(self):
+        fake = _FakeUrlopen([
+            _tool_call({"path": OTHER, "mode": "diff"}),
+            _content(VERDICT_OK)])
+        response = self._run(fake)
+        self.assertIn("FIX-HUNK", fake.tool_content())
+        self.assertEqual(response, VERDICT_OK)
 
     def test_t6_payload_carries_verify_effort_not_default(self):
         fake = _FakeUrlopen([_content(VERDICT_OK)])
@@ -101,6 +125,51 @@ class BatchedCallTest(unittest.TestCase):
         self.assertEqual(payload["reasoning"]["effort"], "high")
 
 
+class FetchContentToolTest(unittest.TestCase):
+    def test_t4_cap_stops_fetches_and_cache_dedupes(self):
+        calls = []
+
+        def fetcher(path):
+            calls.append(path)
+            return ("present", f"content of {path}")
+
+        tool = verify.FetchDiffTool(DIFF, CHANGED, cap=2,
+                                    content_fetcher=fetcher)
+        self.assertIn("content of a.kt",
+                      tool("fetch_diff", {"path": "a.kt", "mode": "content"}))
+        self.assertIn("content of b.kt",
+                      tool("fetch_diff", {"path": "b.kt", "mode": "content"}))
+        over = tool("fetch_diff", {"path": "c.kt", "mode": "content"})
+        self.assertTrue(over.startswith("ERROR"))
+        self.assertIn("call limit", over)
+        self.assertEqual(calls, ["a.kt", "b.kt"])
+
+        tool = verify.FetchDiffTool(DIFF, CHANGED, cap=12,
+                                    content_fetcher=fetcher)
+        first = tool("fetch_diff", {"path": "a.kt", "mode": "content"})
+        second = tool("fetch_diff", {"path": "a.kt", "mode": "content"})
+        self.assertEqual(first, second)
+        self.assertEqual(calls.count("a.kt"), 2)  # once per tool instance
+        self.assertEqual(tool.calls, 2)
+
+    def test_content_absent_unknown_and_bad_paths_are_soft(self):
+        states = {"gone.kt": ("absent", ""), "shaky.kt": ("unknown", "")}
+        tool = verify.FetchDiffTool(
+            DIFF, CHANGED, content_fetcher=lambda p: states[p])
+        self.assertEqual(tool("fetch_diff", {"path": "gone.kt",
+                                             "mode": "content"}),
+                         "[file absent at head]")
+        unknown = tool("fetch_diff", {"path": "shaky.kt", "mode": "content"})
+        self.assertIn("unavailable", unknown)
+        self.assertNotIn("absent", unknown)
+        for bad in ("/etc/passwd", "../secret.kt", "a/../../b.kt"):
+            self.assertTrue(tool("fetch_diff", {"path": bad,
+                                                "mode": "content"}).startswith("ERROR"))
+        bare = verify.FetchDiffTool(DIFF, CHANGED)
+        self.assertTrue(bare("fetch_diff", {"path": CITED,
+                                            "mode": "content"}).startswith("ERROR"))
+
+
 class EffortTest(unittest.TestCase):
     def test_t6_unset_fails_closed_set_returns_value(self):
         self.assertEqual(client.VERIFY_REASONING_EFFORT_ENV,
@@ -113,6 +182,51 @@ class EffortTest(unittest.TestCase):
                 clear=True):
             self.assertEqual(client.get_verify_reasoning_effort(), "high")
 
+
+def _fake_gitlab(method, url, token, data=None, form_data=None, fatal=True):
+    if "/notes" in url:
+        return [{"body": "no conformance section"}]
+    return {"sha": SHA}
+
+
+class MainBatchedTest(unittest.TestCase):
+    def _run_main(self, discussions, response, verify_effort="high"):
+        env = {
+            "FORGE_PLATFORM": "gitlab",
+            "OPENROUTER_API_KEY": "key",
+            "PR_AGENT_GITLAB_TOKEN": "tok",
+            "CI_API_V4_URL": "https://gitlab.example/api/v4",
+            "CI_PROJECT_ID": "1",
+            "FORGE_MODEL": "model",
+        }
+        if verify_effort is not None:
+            env["CHOMP_VERIFY_REASONING_EFFORT"] = verify_effort
+        replies, resolves = [], []
+        with tempfile.TemporaryDirectory() as td:
+            diff_path = os.path.join(td, "mr.diff")
+            with open(diff_path, "w") as f:
+                f.write(DIFF)
+            argv = ["verify.py", "--iid", "7", "--sha", SHA,
+                    "--diff", diff_path]
+            with mock.patch.dict(os.environ, env, clear=True), \
+                 mock.patch("sys.argv", argv), \
+                 mock.patch.object(verify, "gitlab_request",
+                                   side_effect=_fake_gitlab), \
+                 mock.patch.object(verify, "get_forge_discussions",
+                                   return_value=discussions), \
+                 mock.patch.object(verify, "post_discussion_reply",
+                                   side_effect=lambda *a: replies.append(a[3])), \
+                 mock.patch.object(verify, "resolve_discussion",
+                                   side_effect=lambda *a: resolves.append(a[3])), \
+                 mock.patch.object(verify, "call_openrouter_with_tools",
+                                   return_value=response) as llm:
+                verify.main()
+        return llm, replies, resolves
+
+    def test_t5_zero_open_items_makes_zero_model_calls(self):
+        llm, replies, resolves = self._run_main([], "", verify_effort=None)
+        self.assertEqual(llm.call_count, 0)
+        self.assertEqual((replies, resolves), ([], []))
 
 
 if __name__ == "__main__":
