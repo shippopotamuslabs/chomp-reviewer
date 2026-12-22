@@ -376,7 +376,7 @@ The full flow runs in GitHub Actions. Master and verify read pull request state,
 | --- | --- |
 | `.forge/fetch_diff_github.py` | Fetches PR changes from the GitHub API |
 | `.forge/github_backend.py` | The GitHub backend: PR and diff reads, rollup and inline review posting, review-thread resolution |
-| `.forge/ticket.py` | Extracts linked ticket refs (branch, title, body, commits) and fetches Linear/GitHub ticket context for the producers |
+| `.forge/ticket.py` | Extracts linked ticket refs (branch, title, body, commits) and fetches Plane/GitHub ticket context for the producers |
 | `.github/workflows/forge-review.yml` | The reusable workflow consuming repos call |
 | `.forge/thermos.py` | Runs one Thermos lens against a diff, writes findings JSON |
 | `.forge/master.py` | Dedups the three producer outputs, posts the review |
