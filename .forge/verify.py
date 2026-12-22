@@ -806,17 +806,81 @@ def run_verdict_call(api_key, model, prompt, diff, changed_files):
 
 
 def run_batched_verdict_call(api_key, model, prompt, diff, changed_files,
-                             content_fetcher=None, reasoning_effort=None):
+                             content_fetcher=None, reasoning_effort=None,
+                             usage_sink=None):
     """The one batched verdict call for a push (CHOMP-116)."""
     tool = FetchDiffTool(diff, changed_files, cap=VERIFY_FETCH_CALL_CAP,
                          content_fetcher=content_fetcher)
     response = call_openrouter_with_tools(
         api_key, model, prompt, [FETCH_DIFF_TOOL], tool,
         max_tool_rounds=VERIFY_FETCH_MAX_ROUNDS,
-        reasoning_effort=reasoning_effort)
+        reasoning_effort=reasoning_effort, usage_sink=usage_sink)
     if tool.calls:
         print(f"  {tool.usage_summary()}", file=sys.stderr)
     return response
+
+
+def summarize_verification_usage(entries):
+    """Sum per-request usage entries into per-push totals (CHOMP-116)."""
+    entries = entries or []
+
+    def _sum(key):
+        total = 0
+        for entry in entries:
+            value = entry.get(key) if isinstance(entry, dict) else None
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                total += int(value)
+        return total
+
+    prompt_tokens = _sum("prompt_tokens")
+    cached_tokens = _sum("cached_tokens")
+    cache_hit_percent = (round(cached_tokens / prompt_tokens * 100, 1)
+                         if prompt_tokens else 0.0)
+    return {"requests": len(entries),
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": _sum("completion_tokens"),
+            "total_tokens": _sum("total_tokens"),
+            "cached_tokens": cached_tokens,
+            "cache_hit_percent": cache_hit_percent}
+
+
+def format_verification_usage(totals):
+    """One job-log line with every verification usage total (CHOMP-116)."""
+    return ("Verification usage (CHOMP-116): "
+            f"requests={totals['requests']} "
+            f"prompt_tokens={totals['prompt_tokens']} "
+            f"completion_tokens={totals['completion_tokens']} "
+            f"total_tokens={totals['total_tokens']} "
+            f"cached_tokens={totals['cached_tokens']} "
+            f"cache_hit={totals['cache_hit_percent']:.1f}%")
+
+
+def log_verification_usage(usage_entries):
+    """Log totals to stderr and append the step summary (CHOMP-116).
+
+    Never raises and never changes the exit code: a step-summary
+    write failure is a WARNING only.
+    """
+    totals = summarize_verification_usage(usage_entries)
+    print(format_verification_usage(totals), file=sys.stderr)
+    summary_path = os.environ.get("GITHUB_STEP_SUMMARY") or ""
+    if not summary_path:
+        return
+    percent = totals["cache_hit_percent"]
+    section = (
+        "\n### Verification usage (CHOMP-116)\n\n"
+        f"- Requests: {totals['requests']}\n"
+        f"- Prompt tokens: {totals['prompt_tokens']}\n"
+        f"- Completion tokens: {totals['completion_tokens']}\n"
+        f"- Total tokens: {totals['total_tokens']}\n"
+        f"- Cached tokens (cache hits): {totals['cached_tokens']} "
+        f"({percent:.1f}% of prompt tokens)\n")
+    try:
+        with open(summary_path, "a", encoding="utf-8") as f:
+            f.write(section)
+    except OSError as e:
+        print(f"WARNING: could not append verification usage to "
+              f"$GITHUB_STEP_SUMMARY: {e}", file=sys.stderr)
 
 
 VERDICT_EVIDENCE_GUIDANCE = """- The evidence shows the finding's cited files, their conventional companions, and the files the finding names; the changed-files list names every file this PR changes. A changed file whose content is not shown must not be described as unchanged or unmodified — judge only from what is shown.
@@ -1309,16 +1373,20 @@ def main():
         prompt = build_batched_verify_prompt(items, changed_files)
         # Lazy: only a run that calls the model needs the effort.
         effort = get_verify_reasoning_effort()
+        usage_entries = []
         try:
             response = run_batched_verdict_call(
                 api_key, model, prompt, diff, changed_files,
-                content_fetcher, effort)
+                content_fetcher, effort, usage_sink=usage_entries)
         except Exception as e:
             # Parity with the old per-item handling: log, leave every
             # item open, post nothing, and do not exit 1 for this alone.
             batched_failed = True
             print(f"  ERROR: batched LLM call failed: {e}",
                   file=sys.stderr)
+        # CHOMP-116: usage already spent counts even when the call
+        # raised part-way; logging never changes the exit code.
+        log_verification_usage(usage_entries)
         if not batched_failed:
             found, missing = parse_batched_verdicts(
                 response, [i["id"] for i in items])
