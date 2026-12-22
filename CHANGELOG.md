@@ -1,5 +1,11 @@
 # Changelog
 
+## v2.8.6 (2026-12-23)
+
+Add: a portable installer for the chomp-local skill (CHOMP-118). `skills/chomp-local/install.sh` prompts for the destination directory (default `~/.agents/skills/chomp-local`), downloads the latest release tarball from GitHub (or a `--ref` branch/tag), and installs `SKILL.md` plus `prompts/{correctness,structure,contract}.md` there, so the skill runs on any machine without this repo. It refuses to overwrite an existing install without `--force` and warns when the `pr_agent` package is missing (the skill's PR-Agent-prompt stage needs its templates). Both `SKILL.md` copies (`skills/` and `.agents/skills/`) now resolve prompt files beside the skill first, with the in-repo `agent/prompts/` path as fallback, and inline the contract entry defaults (`AGENTS.md`, 2000-line cap) so a portable copy stands alone. Offline regression tests cover the install layout, path patching, and overwrite refusal, and the README documents the one-line curl install.
+
+Consumer action: bump the Chomp pin to v2.8.6 in `.github/workflows/chomp.yml` in each consumer (enclave, stratum, bloviate, shippopotamus-labs-site, agent_core) after this change merges.
+
 ## v2.8.5 (2026-12-22)
 
 Change: verification is one batched call per push (CHOMP-116). `.forge/verify.py` no longer calls the model once per open finding: one call verdicts every open finding (full bodies, never the 4,000-char truncation) plus open conformance criteria, starting from stable prompt rules and the changed-file list. The model inspects files through the existing `fetch_diff` tool, now with two modes: `diff` (changed-file hunks, unchanged) and `content` (full content at PR head, restricted to cited-or-changed files with exact/suffix/BM25 path resolution; unresolved paths are soft errors, never false absences). The fetch budget is capped per push (`VERIFY_FETCH_CALL_CAP`, scaled by item count to an absolute ceiling) and each file is fetched at most once per run (cached). Structured verdicts are completeness-checked before any reply/resolve: a finding missing from the reply stays open with no reply and no resolve. The live-head guard (CHOMP-58) and the zero-open-findings zero-call path are unchanged; GitHub and GitLab backends both keep working. The dead per-criterion conformance pipeline (and its non-fail-closed effort path) is deleted.
