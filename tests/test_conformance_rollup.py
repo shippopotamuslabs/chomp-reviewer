@@ -131,7 +131,7 @@ class TicketDetailsTest(unittest.TestCase):
                 f.write("## Linked ticket context\n")
             with open(os.path.join(d, "ticket.json"), "w") as f:
                 json.dump({"tickets": [
-                    {"provider": "linear", "key": "STR-1",
+                    {"provider": "plane", "key": "STR-1",
                      "title": "T", "url": "https://x/STR-1"}],
                     "sources": []}, f)
             details = master.load_ticket_details(

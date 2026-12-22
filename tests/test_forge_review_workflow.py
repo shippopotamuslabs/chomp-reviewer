@@ -3,12 +3,12 @@
 (renamed from forge-review.yml in the Chomp rename, CHOMP-56).
 
 FRG-5 wires PR-Agent's ticket context into the Forge GitHub workflow:
-an optional LINEAR_API_KEY secret (declared, and forwarded to the PR-Agent
+an optional PLANE_API_KEY secret (declared, and forwarded to the PR-Agent
 producer step only) plus pr_reviewer.check_pr_additional_content enabled via
 dynaconf env override. The producer stays silent and fail-soft.
 
 Verified against the pinned pr-agent 0.49.0 source (wheel inspect):
-- The package contains no "linear" reference: LINEAR_API_KEY is not a key
+- The package contains no "plane" reference: PLANE_API_KEY is not a key
   pr-agent reads; forwarding is future-proof and a no-op when absent.
 - check_pr_additional_content appears only in pr-agent's help docs; no .py
   module or configuration.toml default reads it. Setting
@@ -50,15 +50,15 @@ def _steps(text):
 
 
 class ForgeReviewWorkflowTest(unittest.TestCase):
-    def test_linear_api_key_declared_optional(self):
+    def test_plane_api_key_declared_optional(self):
         text = _read(WORKFLOW)
         decl = re.search(
             r"(?m)^    secrets:\n(?:^ {6,}.*\n)*?"
-            r"^      LINEAR_API_KEY:\n^        required: false\n",
+            r"^      PLANE_API_KEY:\n^        required: false\n",
             text,
         )
         self.assertIsNotNone(
-            decl, "workflow_call.secrets must declare LINEAR_API_KEY with required: false"
+            decl, "workflow_call.secrets must declare PLANE_API_KEY with required: false"
         )
 
     def test_pr_agent_step_forwards_secret_and_flag(self):
@@ -66,19 +66,19 @@ class ForgeReviewWorkflowTest(unittest.TestCase):
         producer = [b for n, b in steps if n.startswith("PR-Agent producer")]
         self.assertEqual(len(producer), 1, "expected exactly one PR-Agent producer step")
         body = producer[0]
-        self.assertIn("LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}", body)
+        self.assertIn("PLANE_API_KEY: ${{ secrets.PLANE_API_KEY }}", body)
         self.assertIn('PR_REVIEWER__CHECK_PR_ADDITIONAL_CONTENT: "true"', body)
 
-    def test_linear_secret_forwarded_to_pr_agent_and_ticket_steps(self):
-        # FRG-6b: the ticket step also receives LINEAR_API_KEY (consumer
-        # key for the Linear GraphQL fetch); no other step may hold it.
+    def test_plane_secret_forwarded_to_pr_agent_and_ticket_steps(self):
+        # FRG-6b: the ticket step also receives PLANE_API_KEY (consumer
+        # key for the Plane fetch); no other step may hold it.
         steps = _steps(_read(WORKFLOW))
-        holders = [n for n, b in steps if "secrets.LINEAR_API_KEY" in b]
+        holders = [n for n, b in steps if "secrets.PLANE_API_KEY" in b]
         self.assertEqual(
             holders,
             ["Fetch linked ticket context",
              "PR-Agent producer (silent, plain-diff)"],
-            "LINEAR_API_KEY must be forwarded only to the ticket and "
+            "PLANE_API_KEY must be forwarded only to the ticket and "
             "PR-Agent producer steps",
         )
 
@@ -101,7 +101,7 @@ class ForgeReviewWorkflowTest(unittest.TestCase):
 
     def test_readme_documents_optional_secret(self):
         text = _read(README)
-        self.assertIn("LINEAR_API_KEY", text)
+        self.assertIn("PLANE_API_KEY", text)
         self.assertIn("CHECK_PR_ADDITIONAL_CONTENT", text)
 
     def test_job_level_concurrency_serializes_per_pr(self):
@@ -246,7 +246,7 @@ class ForgeReviewWorkflowTest(unittest.TestCase):
         self.assertIn("GITHUB_OUTPUT", recheck_id)
         self.assertIn('"exists=%s', recheck_id)
         self.assertIn('"yes" if found else "no"', recheck_id)
-        self.assertNotIn("LINEAR_API_KEY", recheck_id)
+        self.assertNotIn("PLANE_API_KEY", recheck_id)
         master_body = [b for n, b in steps if n.startswith("Master")][0]
         self.assertIn("steps.marker_recheck.outputs.exists", master_body)
         self.assertNotIn("steps.marker.outputs.exists", master_body)

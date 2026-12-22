@@ -127,13 +127,13 @@ def marker_line(token, landing_sha, file_path, rule):
 
 
 def related_ticket_keys(commit):
-    """Linear ticket keys named by a landing commit (subject/body)."""
+    """Plane ticket keys named by a landing commit (subject/body)."""
     if not commit:
         return []
     text = "\n".join([commit.get("subject") or "",
                       commit.get("message") or ""])
     found = ticket_mod.extract_from_source("commits", text,
-                                           provider_hint="linear")
+                                           provider_hint="plane")
     return [t["key"] for t in found]
 
 

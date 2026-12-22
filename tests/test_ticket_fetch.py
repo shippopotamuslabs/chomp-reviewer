@@ -18,6 +18,7 @@ import os
 import tempfile
 import unittest
 import urllib.error
+import urllib.parse
 
 
 def _load(name, filename):
@@ -58,28 +59,48 @@ def _opener(payload=None, error=None):
     return run
 
 
-LINEAR_PAYLOAD = {
-    "data": {
-        "issueSearch": {
-            "nodes": [
-                {"identifier": "STR-123",
-                 "title": "Fix the thing",
-                 "description": "Long description here",
-                 "url": "https://linear.app/team/issue/STR-123",
-                 "state": {"name": "In Progress"},
-                 "labels": {"nodes": [{"name": "bug"}]},
-                 "parent": {"title": "Epic One"}},
-                {"identifier": "STR-999",
-                 "title": "Unrelated",
-                 "description": "",
-                 "url": "https://linear.app/team/issue/STR-999",
-                 "state": {"name": "Todo"},
-                 "labels": {"nodes": []},
-                 "parent": None},
-            ]
-        }
-    }
-}
+PLANE_PROJECTS = {"results": [{"id": "proj-enc", "identifier": "ENC"},
+                              {"id": "proj-str", "identifier": "STR"}],
+                  "next_cursor": None, "next_page_results": False}
+PLANE_ITEMS = {"results": [
+    {"id": "item-1", "sequence_id": 123, "name": "Fix the thing",
+     "description_html": "<p>Long <b>description</b> here</p>",
+     "description_stripped": "",
+     "state": {"id": "st-1", "name": "In Progress"},
+     "labels": [{"id": "lb-1", "name": "bug"}], "parent": "parent-1"},
+    {"id": "item-9", "sequence_id": 999, "name": "Unrelated",
+     "description_html": "", "description_stripped": "",
+     "state": {"name": "Todo"}, "labels": [], "parent": None}],
+    "next_cursor": None, "next_page_results": False}
+PLANE_PARENT = {"id": "parent-1", "name": "Epic One"}
+PLANE_COMMENTS = {"results": [{"comment_html": "<p>First comment</p>",
+                               "comment_stripped": ""}],
+                  "next_cursor": None, "next_page_results": False}
+EMPTY_COMMENTS = {"results": [], "next_cursor": None,
+                  "next_page_results": False}
+
+
+def _plane_opener(item_pages=None, projects=None, comments=None,
+                  parent=None, error=None):
+    def run(req, timeout=30):
+        if error is not None:
+            raise error
+        parsed = urllib.parse.urlparse(req.full_url)
+        path, qs = parsed.path, urllib.parse.parse_qs(parsed.query)
+        if path.endswith("/projects/"):
+            return _FakeResp(projects or PLANE_PROJECTS)
+        if "/comments/" in path:
+            return _FakeResp(comments if comments is not None
+                             else PLANE_COMMENTS)
+        if path.endswith("/work-items/"):
+            pages = item_pages or [PLANE_ITEMS]
+            idx = 1 if qs.get("cursor", [None])[0] == "c2" and len(pages) > 1 else 0
+            return _FakeResp(pages[idx])
+        if "/work-items/" in path:
+            return _FakeResp(parent if parent is not None else PLANE_PARENT)
+        raise AssertionError(path)
+    return run
+
 
 GITHUB_PAYLOAD = {
     "title": "Crash on launch",
@@ -90,48 +111,62 @@ GITHUB_PAYLOAD = {
 }
 
 
-class FetchLinearTest(unittest.TestCase):
-    def test_success_picks_exact_identifier(self):
-        got = ticket.fetch_linear("STR-123", "key",
-                                  opener=_opener(LINEAR_PAYLOAD))
-        self.assertEqual(got["provider"], "linear")
-        self.assertEqual(got["key"], "STR-123")
+class FetchPlaneTest(unittest.TestCase):
+    def test_success_picks_exact_sequence_id(self):
+        got = ticket.fetch_plane("ENC-123", "key", opener=_plane_opener())
+        self.assertEqual(got["provider"], "plane")
+        self.assertEqual(got["key"], "ENC-123")
         self.assertEqual(got["id"], "123")
         self.assertEqual(got["title"], "Fix the thing")
-        self.assertEqual(got["url"],
-                         "https://linear.app/team/issue/STR-123")
+        self.assertIn("proj-enc", got["url"])
+        self.assertIn("item-1", got["url"])
         self.assertEqual(got["state"], "In Progress")
         self.assertEqual(got["labels"], ["bug"])
         self.assertEqual(got["parent_title"], "Epic One")
-        self.assertEqual(got["description"], "Long description here")
+        self.assertIn("Long description here", got["description"])
+        self.assertIn("First comment", got["description"])
 
-    def test_no_exact_match_is_fail_soft(self):
-        got = ticket.fetch_linear("STR-1", "key",
-                                  opener=_opener(LINEAR_PAYLOAD))
+    def test_missing_ticket_is_fail_soft(self):
+        got = ticket.fetch_plane("ENC-1", "key", opener=_plane_opener())
         self.assertEqual(got["title"], "")
-        self.assertEqual(got["labels"], [])
-        self.assertIsNone(got["parent_title"])
-        self.assertIn("STR-1", got["description"])
+        self.assertIn("ENC-1", got["description"])
+
+    def test_missing_project_is_fail_soft(self):
+        got = ticket.fetch_plane("XXX-5", "key", opener=_plane_opener())
+        self.assertEqual(got["title"], "")
+        self.assertIn("project", got["description"])
 
     def test_http_error_is_fail_soft(self):
         err = urllib.error.HTTPError("http://x", 403, "Forbidden", {}, None)
-        got = ticket.fetch_linear("STR-123", "key",
-                                  opener=_opener(error=err))
+        got = ticket.fetch_plane("ENC-123", "key",
+                                 opener=_plane_opener(error=err))
         self.assertEqual(got["title"], "")
         self.assertIn("failed", got["description"])
 
     def test_missing_key_is_fail_soft(self):
-        got = ticket.fetch_linear("STR-123", "")
+        got = ticket.fetch_plane("ENC-123", "")
         self.assertEqual(got["title"], "")
-        self.assertIn("LINEAR_API_KEY", got["description"])
+        self.assertIn("PLANE_API_KEY", got["description"])
+
+    def test_pagination_second_page_found(self):
+        page1 = {"results": [PLANE_ITEMS["results"][1]],
+                 "next_cursor": "c2", "next_page_results": True}
+        page2 = {"results": [PLANE_ITEMS["results"][0]],
+                 "next_cursor": None, "next_page_results": False}
+        got = ticket.fetch_plane(
+            "ENC-123", "key",
+            opener=_plane_opener(item_pages=[page1, page2]))
+        self.assertEqual(got["title"], "Fix the thing")
 
     def test_clip(self):
-        big = dict(LINEAR_PAYLOAD)
-        node = dict(big["data"]["issueSearch"]["nodes"][0])
-        node["description"] = "x" * (ticket.DESCRIPTION_CLIP_CHARS + 50)
-        big = {"data": {"issueSearch": {"nodes": [node]}}}
-        got = ticket.fetch_linear("STR-123", "key",
-                                  opener=_opener(big))
+        item = dict(PLANE_ITEMS["results"][0])
+        item["description_html"] = "x" * (ticket.DESCRIPTION_CLIP_CHARS + 50)
+        page = {"results": [item], "next_cursor": None,
+                "next_page_results": False}
+        got = ticket.fetch_plane(
+            "ENC-123", "key",
+            opener=_plane_opener(item_pages=[page],
+                                  comments=EMPTY_COMMENTS))
         self.assertEqual(len(got["description"]),
                          ticket.DESCRIPTION_CLIP_CHARS)
 
@@ -186,8 +221,8 @@ class FetchPrCommitsTest(unittest.TestCase):
 class ArtifactTest(unittest.TestCase):
     def test_frozen_schema_keys(self):
         extracted = ticket.extract_tickets("main", "Fix STR-123", "", [])
-        fetched = [dict(ticket.fetch_linear(
-            "STR-123", "k", opener=_opener(LINEAR_PAYLOAD)), source="x")]
+        fetched = [dict(ticket.fetch_plane(
+            "STR-123", "k", opener=_plane_opener()), source="x")]
         art = ticket.build_artifact(extracted, fetched)
         self.assertEqual(set(art.keys()), {"tickets", "sources"})
         self.assertEqual(set(art["tickets"][0].keys()),
@@ -206,7 +241,7 @@ class ArtifactTest(unittest.TestCase):
 
     def test_md_delimiter_and_blocks(self):
         art = {"tickets": [
-            {"provider": "linear", "key": "STR-123", "id": "123",
+            {"provider": "plane", "key": "STR-123", "id": "123",
              "title": "T", "url": "https://x", "state": "Todo",
              "labels": ["a"], "parent_title": None,
              "description": "line1\nline2", "source": "title"}],
@@ -227,7 +262,7 @@ class ArtifactTest(unittest.TestCase):
 
 class ResolveAndWriteTest(unittest.TestCase):
     def test_writes_both_files_and_never_raises(self):
-        env = {"LINEAR_API_KEY": "", "GITHUB_TOKEN": "",
+        env = {"PLANE_API_KEY": "", "GITHUB_TOKEN": "",
                "GITHUB_API_URL": "https://api.github.com",
                "GITHUB_REPOSITORY": "o/r"}
         with tempfile.TemporaryDirectory() as d:
@@ -342,7 +377,7 @@ class PromptWiringTest(unittest.TestCase):
                 f.write("## Linked ticket context\n")
             with open(os.path.join(d, "ticket.json"), "w") as f:
                 json.dump({"tickets": [
-                    {"provider": "linear", "key": "STR-1"}],
+                    {"provider": "plane", "key": "STR-1"}],
                     "sources": []}, f)
             text, keys = master.load_ticket(md_path)
             self.assertEqual(keys, ["STR-1"])

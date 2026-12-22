@@ -185,10 +185,10 @@ name: Chomp Review
 # from 2.0 - the field check CHOMP-30 compares against.
 #
 # Optional secrets in the CALLER repo:
-#   LINEAR_API_KEY:         Read by the (pinned, unmodified) PR-Agent
-#                           so ticket-aware PR-Agent features resolve Linear
-#                           tickets for consumers who provide one. Absence
-#                           changes nothing.
+#   PLANE_API_KEY:          Read by Chomp's ticket step to fetch linked
+#                           Plane work items (workspace shippopotamus-labs);
+#                           also forwarded to the PR-Agent producer
+#                           (no-op there today). Absence changes nothing.
 #
 # Behavior mirrors the GitLab template: producers are silent and
 # fail-soft (a failed producer never blocks the caller's pipeline),
@@ -258,7 +258,7 @@ on:
         required: false
       FORGE_APP_PRIVATE_KEY:
         required: false
-      LINEAR_API_KEY:
+      PLANE_API_KEY:
         required: false
 
 jobs:
@@ -472,7 +472,7 @@ jobs:
         working-directory: forge
         env:
           GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}
-          LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
+          PLANE_API_KEY: ${{ secrets.PLANE_API_KEY }}
           TICKET_BRANCH: ${{ steps.prctx.outputs.head_ref }}
           TICKET_TITLE: ${{ steps.prctx.outputs.title }}
           TICKET_BODY: ${{ steps.prctx.outputs.body }}
@@ -610,12 +610,12 @@ jobs:
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
           FORGE_MODEL: ${{ steps.cfg.outputs.model }}
           CHOMP_REASONING_EFFORT: ${{ steps.cfg.outputs.reasoning_effort }}
-          # Ticket context for the PR-Agent handler. LINEAR_API_KEY is
+          # Ticket context for the PR-Agent handler. PLANE_API_KEY is
           # optional: when the caller does not provide it the value is
           # empty and nothing changes. PR_REVIEWER__CHECK_PR_ADDITIONAL_CONTENT
           # is the dynaconf env override for pr_reviewer.check_pr_additional_content
           # (same SECTION__KEY convention as CONFIG__MODEL below).
-          LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
+          PLANE_API_KEY: ${{ secrets.PLANE_API_KEY }}
           PR_REVIEWER__CHECK_PR_ADDITIONAL_CONTENT: "true"
           # Path to the ticket artifact produced by the ticket step above.
           # Harmless context only; pr-agent in plain-diff mode reads the
