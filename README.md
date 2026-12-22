@@ -248,6 +248,16 @@ The CHOMP-103 provider pin follows the model automatically: payloads for a DeepS
 
 The project also needs a `.pr_agent.toml` at its root with review guidance for PR-Agent. The review step fails when the file is missing.
 
+### Install the chomp-local skill anywhere
+
+Install the local-review skill outside this repo with one line:
+
+```
+curl -fsSL https://raw.githubusercontent.com/shippopotamuslabs/chomp-reviewer/main/skills/chomp-local/install.sh | bash
+```
+
+The installer writes `SKILL.md` plus `prompts/correctness.md`, `prompts/structure.md`, and `prompts/contract.md` into the destination you pick (default `~/.agents/skills/chomp-local`). Its PR-Agent-prompt stage needs the `pr_agent` package: run `python3 -m pip install pr-agent` if the installer warns it is missing. Restart your agent session afterward.
+
 ## Your own Chomp app
 
 Reviews post under a GitHub App identity, not a user account. The workflow's `chomp_app_id` input defaults to the Shippopotamus Chomp app, which installs only on Shippopotamus repos - so every other adopter creates their own app once and passes its ID in the caller workflow, as in the Setup example above.
