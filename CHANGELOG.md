@@ -1,5 +1,13 @@
 # Changelog
 
+## v2.8.5 (2026-12-22)
+
+Change: verification is one batched call per push (CHOMP-116). `.forge/verify.py` no longer calls the model once per open finding: one call verdicts every open finding (full bodies, never the 4,000-char truncation) plus open conformance criteria, starting from stable prompt rules and the changed-file list. The model inspects files through the existing `fetch_diff` tool, now with two modes: `diff` (changed-file hunks, unchanged) and `content` (full content at PR head, restricted to cited-or-changed files with exact/suffix/BM25 path resolution; unresolved paths are soft errors, never false absences). The fetch budget is capped per push (`VERIFY_FETCH_CALL_CAP`, scaled by item count to an absolute ceiling) and each file is fetched at most once per run (cached). Structured verdicts are completeness-checked before any reply/resolve: a finding missing from the reply stays open with no reply and no resolve. The live-head guard (CHOMP-58) and the zero-open-findings zero-call path are unchanged; GitHub and GitLab backends both keep working. The dead per-criterion conformance pipeline (and its non-fail-closed effort path) is deleted.
+
+Per-stage effort and usage (CHOMP-116): verification reads `CHOMP_VERIFY_REASONING_EFFORT` (workflow input `verify_reasoning_effort`, else the Actions variable of the same name) and fails closed when unset — there is no hard-coded fallback at any layer; `max` remains reserved for producer/synthesis calls. Each batched run logs per-push verification usage (requests, prompt/completion/total tokens, cached tokens, cache-hit %) to the job log and the Actions run summary, so the cost drop against the Dec 20-22 baseline is measurable.
+
+Consumer action: BEFORE bumping the pin, set `CHOMP_VERIFY_REASONING_EFFORT` (org-level or caller Actions variable; the workflow input also works) — verification fails closed without it on any PR with open findings. Then bump the Chomp pin to v2.8.5 in `.github/workflows/chomp.yml` in each consumer (enclave, stratum, bloviate, cloud-agent-compute, agent_core, shippopotamus-labs-site).
+
 ## v2.8.4 (2026-12-22)
 
 Change: ticket fetch reads Plane (CHOMP-114). `.forge/ticket.py` `fetch_linear` is replaced by `fetch_plane` against `api.plane.so` workspace `shippopotamus-labs` with `X-API-Key` from `PLANE_API_KEY`; the provider is renamed `linear` -> `plane` in extraction and the artifact. The artifact shape is unchanged (title/url/state/labels/parent/description), plus work-item comments appended to the description; HTML is stripped to text.
