@@ -254,40 +254,36 @@ class CallWithToolsTest(unittest.TestCase):
         self.assertNotIn("tools", final)
 
 
-class RunVerdictCallTest(unittest.TestCase):
+class RunBatchedVerdictCallTest(unittest.TestCase):
     def test_fetch_closes_evidence_gap_end_to_end(self):
-        # The scoped evidence in the prompt lacks OTHER's hunks; the
-        # model fetches them, then verdicts on what it fetched.
-        prompt = verify.build_verify_prompt(
-            "A finding about verify.py.", "scoped diff without OTHER",
-            changed_files=CHANGED)
+        # The batched prompt shows no hunks; the model fetches OTHER's
+        # hunks, then verdicts on what it fetched.
+        prompt = verify.build_batched_verify_prompt(
+            [{"id": "d1", "body": "A finding about verify.py."}], CHANGED)
         fake = _FakeUrlopen([
             _tool_call_response("fetch_diff", json.dumps({"path": OTHER})),
             _content_response(
-                '{"verdict": "ADDRESSED", "reason": "fix is in verify.py"}'),
+                '{"verdicts": [{"id": "d1", "verdict": "ADDRESSED", '
+                '"reason": "fix is in verify.py"}]}'),
         ])
         with mock.patch.object(client.urllib.request, "urlopen", fake):
-            response = verify.run_verdict_call("KEY", "model", prompt,
-                                               DIFF, CHANGED)
-        verdict, reason = verify.parse_verdict_response(response)
-        self.assertEqual(verdict, "ADDRESSED")
+            response = verify.run_batched_verdict_call(
+                "KEY", "model", prompt, DIFF, CHANGED)
+        found, missing = verify.parse_batched_verdicts(response, ["d1"])
+        self.assertEqual(found["d1"][0], "ADDRESSED")
+        self.assertEqual(missing, [])
         second = json.loads(fake.requests[1].data.decode())
         tool_msg = [m for m in second["messages"] if m["role"] == "tool"][0]
         self.assertIn("VERIFY-HUNK", tool_msg["content"])
 
 
 class PromptGuidanceTest(unittest.TestCase):
-    def test_verify_prompt_carries_fetch_guidance(self):
-        prompt = verify.build_verify_prompt("finding", "diff",
-                                            changed_files=CHANGED)
-        self.assertIn("fetch_diff", prompt)
-        self.assertIn("verdict turns on a changed file", prompt)
-
-    def test_conformance_prompt_carries_manifest_and_guidance(self):
-        prompt = verify.build_conformance_prompt(
-            "criterion", "evidence", changed_files=CHANGED)
+    def test_batched_prompt_carries_manifest_and_guidance(self):
+        prompt = verify.build_batched_verify_prompt(
+            [{"id": "d1", "body": "finding"}], CHANGED)
         self.assertIn("## Files changed in this PR (names only)", prompt)
         self.assertIn("fetch_diff", prompt)
+        self.assertIn("mode=diff", prompt)
 
 
 if __name__ == "__main__":

@@ -140,37 +140,39 @@ class EvidenceFilesTest(unittest.TestCase):
         self.assertEqual(verify.evidence_files(body, diff), [PROD, TEST])
 
 
-class SelectDiffIntegrationTest(unittest.TestCase):
-    def test_bare_cited_test_section_reaches_evidence(self):
+class CitedUnionIntegrationTest(unittest.TestCase):
+    # main() builds the content-mode allowed set from evidence_files()
+    # over every item body; bare citations and companions must land in
+    # that union.
+    def test_bare_cited_test_file_in_union(self):
         body = _agent_prompt_body([f"- {PROD}[44-45]", f"- {TEST}"])
         diff = "\n".join([
             _section(PROD, "@@ -1 +1 @@\n+prod"),
             _section(TEST, "@@ -1,0 +1,77 @@\n+    @Test fun included() {}"),
         ])
-        scoped = verify.select_diff_for_finding(diff, body)
-        self.assertIn("@Test fun included", scoped)
+        self.assertEqual(verify.evidence_files(body, diff), [PROD, TEST])
 
-    def test_companion_section_reaches_evidence(self):
+    def test_companion_in_union(self):
         body = _agent_prompt_body([f"- {PROD}[44-45]"])
         diff = "\n".join([
             _section(PROD, "@@ -1 +1 @@\n+prod"),
             _section(TEST, "@@ -1,0 +1,40 @@\n+class CompanionTest {}"),
         ])
-        scoped = verify.select_diff_for_finding(diff, body)
-        self.assertIn("CompanionTest", scoped)
+        self.assertEqual(verify.evidence_files(body, diff), [PROD, TEST])
 
 
 class VerifyPromptTest(unittest.TestCase):
     def test_manifest_and_guidance_present_when_changed_files_given(self):
-        prompt = verify.build_verify_prompt(
-            "finding", "diff", changed_files=[PROD, TEST])
+        prompt = verify.build_batched_verify_prompt(
+            [{"id": "d1", "body": "finding"}], [PROD, TEST])
         self.assertIn("## Files changed in this PR (names only)", prompt)
         self.assertIn(f"- {TEST}", prompt)
         self.assertIn("must not be described as unchanged", prompt)
         self.assertIn("not a hardcoded literal", prompt)
 
     def test_no_manifest_by_default(self):
-        prompt = verify.build_verify_prompt("finding", "diff")
+        prompt = verify.build_batched_verify_prompt(
+            [{"id": "d1", "body": "finding"}], [])
         self.assertNotIn("Files changed in this PR", prompt)
         # Guidance is unconditional.
         self.assertIn("must not be described as unchanged", prompt)
