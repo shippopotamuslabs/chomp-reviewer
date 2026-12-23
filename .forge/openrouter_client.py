@@ -70,6 +70,25 @@ def get_reasoning_effort():
     effort = (os.environ.get(REASONING_EFFORT_ENV) or "").strip()
     return effort or REASONING_EFFORT
 
+
+# Verification effort (CHOMP-116): fails closed when unset; unlike
+# the producer effort above, there is no hard-coded fallback.
+VERIFY_REASONING_EFFORT_ENV = "CHOMP_VERIFY_REASONING_EFFORT"
+
+
+def get_verify_reasoning_effort():
+    """Configured verification effort, or exit(1) when unset/blank."""
+    effort = (os.environ.get(VERIFY_REASONING_EFFORT_ENV) or "").strip()
+    if not effort:
+        print("ERROR: no verification reasoning effort configured: "
+              "CHOMP_VERIFY_REASONING_EFFORT is unset or blank. Set the "
+              "verify_reasoning_effort input or the "
+              "CHOMP_VERIFY_REASONING_EFFORT Actions variable. "
+              "Verification has no default effort and will not "
+              "substitute one (CHOMP-116).", file=sys.stderr)
+        sys.exit(1)
+    return effort
+
 # Default output cap for every request (CHOMP-104, superseding the
 # CHOMP-98 DeepSeek figure): Muse Ember 1.1's real output
 # maximum (524,288 tokens on its Google endpoint; the Meta endpoint
@@ -169,9 +188,12 @@ def _post_chat_completion(api_key, data):
             raise RuntimeError(f"OpenRouter API call failed: {e}") from e
 
 
-def call_openrouter(api_key, model, prompt, max_tokens=MAX_TOKENS):
+def call_openrouter(api_key, model, prompt, max_tokens=MAX_TOKENS,
+                    reasoning_effort=None):
     """Call OpenRouter chat completions API. Returns the response content.
 
+    reasoning_effort=None keeps the producer/synthesis behavior
+    (get_reasoning_effort()); a provided value is sent verbatim.
     Raises RuntimeError on failure (429s retried inside
     _post_chat_completion).
     """
@@ -180,7 +202,9 @@ def call_openrouter(api_key, model, prompt, max_tokens=MAX_TOKENS):
         "messages": [{"role": "user", "content": prompt}],
         "max_tokens": max_tokens,
         "temperature": 0.1,
-        "reasoning": {"effort": get_reasoning_effort()},
+        "reasoning": {"effort": reasoning_effort
+                      if reasoning_effort is not None
+                      else get_reasoning_effort()},
     }
     provider = provider_filter(model)
     if provider is not None:
@@ -217,17 +241,23 @@ def _run_tool_call(tool_handler, call):
 
 
 def call_openrouter_with_tools(api_key, model, prompt, tools, tool_handler,
-                               max_tokens=MAX_TOKENS, max_tool_rounds=8):
+                               max_tokens=MAX_TOKENS, max_tool_rounds=8,
+                               reasoning_effort=None):
     """Call OpenRouter with function tools; run the tool-call round trip.
 
     tools is the OpenAI-style tool schema list; tool_handler(name,
     arguments) -> str executes one call. The model may call tools for up
     to max_tool_rounds rounds; after that, one final tool-less request
     forces a text answer, so the caller always gets content back.
+    reasoning_effort=None keeps get_reasoning_effort(); a provided
+    value is sent verbatim (verification passes its fail-closed
+    effort explicitly, CHOMP-116).
     Returns the final message content. Raises RuntimeError on transport
     failure, like call_openrouter.
     """
     messages = [{"role": "user", "content": prompt}]
+    effort = (reasoning_effort if reasoning_effort is not None
+              else get_reasoning_effort())
 
     def payload(with_tools):
         data = {
@@ -235,7 +265,7 @@ def call_openrouter_with_tools(api_key, model, prompt, tools, tool_handler,
             "messages": messages,
             "max_tokens": max_tokens,
             "temperature": 0.1,
-            "reasoning": {"effort": get_reasoning_effort()},
+            "reasoning": {"effort": effort},
         }
         provider = provider_filter(model)
         if provider is not None:

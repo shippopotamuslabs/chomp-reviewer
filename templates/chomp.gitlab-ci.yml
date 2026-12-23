@@ -14,6 +14,7 @@
 #   OPENROUTER_API_KEY:     API key for OpenRouter (thermos lenses + master dedup)
 #   PR_AGENT_GITLAB_TOKEN:  GitLab token with `api` scope (diff fetch + posting reviews)
 #   FORGE_MODEL:            Model ID (required; Chomp has no default model)
+#   CHOMP_VERIFY_REASONING_EFFORT: Verification reasoning effort (required; verification fails closed without it)
 #
 # Optional CI variables:
 #   FORGE_REF:              forge-reviewer ref to download scripts from (default: v1.0.0)
