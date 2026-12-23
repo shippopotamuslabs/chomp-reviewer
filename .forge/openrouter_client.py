@@ -147,12 +147,55 @@ def _rate_limit_delay(attempt, error):
     return delay
 
 
-def _post_chat_completion(api_key, data):
+def _usage_int(value):
+    """Int token count, or 0 for missing/null/non-numeric values."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return 0
+    return int(value)
+
+
+def _record_usage(usage_sink, response):
+    """Append one usage entry for a successful response (CHOMP-116).
+
+    Extraction never raises: a missing or malformed usage block still
+    appends the request with zeros, so verification cost stays counted.
+    """
+    if usage_sink is None:
+        return
+    entry = {"prompt_tokens": 0, "completion_tokens": 0,
+             "total_tokens": 0, "cached_tokens": 0}
+    try:
+        usage = response.get("usage") if isinstance(response, dict) else None
+        if isinstance(usage, dict):
+            entry["prompt_tokens"] = _usage_int(usage.get("prompt_tokens"))
+            entry["completion_tokens"] = _usage_int(
+                usage.get("completion_tokens"))
+            total = usage.get("total_tokens")
+            entry["total_tokens"] = (
+                _usage_int(total)
+                if isinstance(total, (int, float))
+                and not isinstance(total, bool)
+                else entry["prompt_tokens"] + entry["completion_tokens"])
+            details = usage.get("prompt_tokens_details")
+            if isinstance(details, dict):
+                entry["cached_tokens"] = _usage_int(
+                    details.get("cached_tokens"))
+    except Exception:
+        pass
+    try:
+        usage_sink.append(entry)
+    except Exception:
+        pass
+
+
+def _post_chat_completion(api_key, data, usage_sink=None):
     """POST one chat-completions payload; return the parsed response.
 
     Raises RuntimeError on failure. HTTP 429 responses are retried with
     exponential backoff (honoring Retry-After) up to
-    RATE_LIMIT_MAX_ATTEMPTS total attempts before raising.
+    RATE_LIMIT_MAX_ATTEMPTS total attempts before raising. On each
+    successful response, one usage entry goes to usage_sink when given
+    (CHOMP-116); 429 retries record nothing.
     """
     url = "https://openrouter.ai/api/v1/chat/completions"
     for attempt in range(RATE_LIMIT_MAX_ATTEMPTS):
@@ -168,7 +211,9 @@ def _post_chat_completion(api_key, data):
         )
         try:
             with urllib.request.urlopen(req, timeout=300) as resp:
-                return json.load(resp)
+                result = json.load(resp)
+            _record_usage(usage_sink, result)
+            return result
         except urllib.error.HTTPError as e:
             try:
                 body = e.read().decode()[:2000]
@@ -189,7 +234,7 @@ def _post_chat_completion(api_key, data):
 
 
 def call_openrouter(api_key, model, prompt, max_tokens=MAX_TOKENS,
-                    reasoning_effort=None):
+                    reasoning_effort=None, usage_sink=None):
     """Call OpenRouter chat completions API. Returns the response content.
 
     reasoning_effort=None keeps the producer/synthesis behavior
@@ -209,7 +254,7 @@ def call_openrouter(api_key, model, prompt, max_tokens=MAX_TOKENS,
     provider = provider_filter(model)
     if provider is not None:
         data["provider"] = provider
-    result = _post_chat_completion(api_key, data)
+    result = _post_chat_completion(api_key, data, usage_sink=usage_sink)
     return result["choices"][0]["message"]["content"]
 
 
@@ -242,7 +287,7 @@ def _run_tool_call(tool_handler, call):
 
 def call_openrouter_with_tools(api_key, model, prompt, tools, tool_handler,
                                max_tokens=MAX_TOKENS, max_tool_rounds=8,
-                               reasoning_effort=None):
+                               reasoning_effort=None, usage_sink=None):
     """Call OpenRouter with function tools; run the tool-call round trip.
 
     tools is the OpenAI-style tool schema list; tool_handler(name,
@@ -275,7 +320,8 @@ def call_openrouter_with_tools(api_key, model, prompt, tools, tool_handler,
         return data
 
     for _ in range(max_tool_rounds + 1):
-        result = _post_chat_completion(api_key, payload(True))
+        result = _post_chat_completion(api_key, payload(True),
+                                       usage_sink=usage_sink)
         message = result["choices"][0]["message"]
         tool_calls = message.get("tool_calls") or []
         if not tool_calls:
@@ -295,5 +341,6 @@ def call_openrouter_with_tools(api_key, model, prompt, tools, tool_handler,
         "role": "user",
         "content": "Tool budget exhausted. Answer now, with text only.",
     })
-    result = _post_chat_completion(api_key, payload(False))
+    result = _post_chat_completion(api_key, payload(False),
+                                   usage_sink=usage_sink)
     return result["choices"][0]["message"].get("content") or ""

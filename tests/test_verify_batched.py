@@ -8,6 +8,7 @@ with no hard-coded fallback.
 
 Run:  python3 -m unittest discover -s tests -v
 """
+import contextlib
 import importlib.util
 import io
 import json
@@ -263,6 +264,204 @@ class MainBatchedTest(unittest.TestCase):
         llm, replies, resolves = self._run_main([], "", verify_effort=None)
         self.assertEqual(llm.call_count, 0)
         self.assertEqual((replies, resolves), ([], []))
+
+
+def _payload(message, usage=None):
+    body = {"choices": [{"message": message}]}
+    if usage is not None:
+        body["usage"] = usage
+    return io.BytesIO(json.dumps(body).encode())
+
+
+def _usage(prompt, completion, cached, total=None):
+    usage = {"prompt_tokens": prompt, "completion_tokens": completion,
+             "prompt_tokens_details": {"cached_tokens": cached}}
+    if total is not None:
+        usage["total_tokens"] = total
+    return usage
+
+
+def _entry(prompt, completion, cached, total):
+    return {"prompt_tokens": prompt, "completion_tokens": completion,
+            "total_tokens": total, "cached_tokens": cached}
+
+
+class VerificationUsageSinkTest(unittest.TestCase):
+    def test_sink_accumulates_over_tool_round_trip(self):
+        tool_msg = {"content": None, "tool_calls": [{
+            "id": "c1", "type": "function",
+            "function": {"name": "fetch_diff",
+                         "arguments": json.dumps(
+                             {"path": CITED, "mode": "content"})}}]}
+        fake = _FakeUrlopen([
+            _payload(tool_msg, _usage(1000, 100, 600, total=1100)),
+            _payload({"content": VERDICT_OK}, _usage(2000, 200, 1500))])
+        sink = []
+        prompt = verify.build_batched_verify_prompt(
+            [{"id": "d1", "body": "finding"}], CHANGED)
+        with mock.patch.object(client.urllib.request, "urlopen", fake):
+            verify.run_batched_verdict_call(
+                "KEY", "model", prompt, DIFF, CHANGED,
+                lambda p: ("present", "CLEAN"), "high", usage_sink=sink)
+        self.assertEqual(sink, [_entry(1000, 100, 600, 1100),
+                                _entry(2000, 200, 1500, 2200)])
+        self.assertEqual(
+            verify.summarize_verification_usage(sink),
+            {"requests": 2, "prompt_tokens": 3000,
+             "completion_tokens": 300, "total_tokens": 3300,
+             "cached_tokens": 2100, "cache_hit_percent": 70.0})
+
+    def test_missing_malformed_usage_counts_request_with_zeros(self):
+        cases = [
+            (None, _entry(0, 0, 0, 0)),
+            ({"prompt_tokens": 10, "completion_tokens": 5},
+             _entry(10, 5, 0, 15)),
+            ({"prompt_tokens": None, "completion_tokens": None,
+              "total_tokens": None, "prompt_tokens_details": None},
+             _entry(0, 0, 0, 0)),
+            ({"prompt_tokens": "bad", "completion_tokens": 7,
+              "total_tokens": "bad",
+              "prompt_tokens_details": {"cached_tokens": "bad"}},
+             _entry(0, 7, 0, 7)),
+            ({"prompt_tokens": 3, "completion_tokens": 2,
+              "prompt_tokens_details": "nope"},
+             _entry(3, 2, 0, 5)),
+        ]
+        for usage, expected in cases:
+            sink = []
+            fake = _FakeUrlopen([
+                _payload({"content": "ok"}, usage)])
+            with mock.patch.object(client.urllib.request, "urlopen", fake):
+                self.assertEqual(
+                    client.call_openrouter("KEY", "model", "p",
+                                           usage_sink=sink), "ok")
+            self.assertEqual(sink, [expected])
+
+    def test_no_sink_keeps_existing_behavior(self):
+        fake = _FakeUrlopen([_payload({"content": "ok"},
+                                      _usage(1, 1, 1, total=2))])
+        with mock.patch.object(client.urllib.request, "urlopen", fake):
+            self.assertEqual(client.call_openrouter("KEY", "model", "p"), "ok")
+
+    def test_format_line_carries_labels_and_all_six_values(self):
+        totals = {"requests": 3, "prompt_tokens": 12000,
+                  "completion_tokens": 900, "total_tokens": 12900,
+                  "cached_tokens": 8000, "cache_hit_percent": 66.7}
+        line = verify.format_verification_usage(totals)
+        for label in ("requests", "prompt_tokens", "completion_tokens",
+                      "total_tokens", "cached_tokens", "cache_hit"):
+            self.assertIn(label, line)
+        for value in ("3", "12000", "900", "12900", "8000", "66.7%"):
+            self.assertIn(value, line)
+
+    def test_summarize_zero_prompt_percent_is_zero(self):
+        totals = verify.summarize_verification_usage([_entry(0, 5, 0, 5)])
+        self.assertEqual(totals["cache_hit_percent"], 0.0)
+
+
+class VerificationUsageMainTest(unittest.TestCase):
+    def _run_main(self, discussions, entries, response=None, error=None,
+                  summary_is_dir=False):
+        env = {
+            "FORGE_PLATFORM": "gitlab",
+            "OPENROUTER_API_KEY": "key",
+            "PR_AGENT_GITLAB_TOKEN": "tok",
+            "CI_API_V4_URL": "https://gitlab.example/api/v4",
+            "CI_PROJECT_ID": "1",
+            "FORGE_MODEL": "model",
+            "CHOMP_VERIFY_REASONING_EFFORT": "high",
+        }
+        replies, resolves = [], []
+
+        def fake_llm(*args, **kwargs):
+            sink = kwargs.get("usage_sink")
+            self.assertIsNotNone(sink)
+            sink.extend(entries)
+            if error is not None:
+                raise error
+            return response
+
+        with tempfile.TemporaryDirectory() as td:
+            diff_path = os.path.join(td, "mr.diff")
+            with open(diff_path, "w") as f:
+                f.write(DIFF)
+            summary_path = os.path.join(td, "summary.md")
+            if summary_is_dir:
+                os.mkdir(summary_path)
+            else:
+                with open(summary_path, "w") as f:
+                    f.write("")
+            env["GITHUB_STEP_SUMMARY"] = summary_path
+            argv = ["verify.py", "--iid", "7", "--sha", SHA,
+                    "--diff", diff_path]
+            stderr = io.StringIO()
+            with mock.patch.dict(os.environ, env, clear=True), \
+                 mock.patch("sys.argv", argv), \
+                 mock.patch.object(verify, "gitlab_request",
+                                   side_effect=_fake_gitlab), \
+                 mock.patch.object(verify, "get_forge_discussions",
+                                   return_value=discussions), \
+                 mock.patch.object(verify, "post_discussion_reply",
+                                   side_effect=lambda *a: replies.append(a[3])), \
+                 mock.patch.object(verify, "resolve_discussion",
+                                   side_effect=lambda *a: resolves.append(a[3])), \
+                 mock.patch.object(verify, "call_openrouter_with_tools",
+                                   side_effect=fake_llm) as llm, \
+                 contextlib.redirect_stderr(stderr):
+                verify.main()
+            summary = ""
+            if not summary_is_dir:
+                with open(summary_path) as f:
+                    summary = f.read()
+        return llm, replies, resolves, stderr.getvalue(), summary
+
+    def test_main_logs_usage_line_and_summary_section(self):
+        discussions = [{"id": "d1", "body": "finding", "notes": []}]
+        entries = [_entry(1000, 100, 600, 1100), _entry(2000, 200, 1500, 2200)]
+        resp = ('{"verdicts": [{"id": "d1", "verdict": "ADDRESSED",'
+                ' "reason": "fixed"}]}')
+        llm, replies, resolves, stderr, summary = self._run_main(
+            discussions, entries, response=resp)
+        self.assertEqual(llm.call_count, 1)
+        self.assertEqual((replies, resolves), (["d1"], ["d1"]))
+        self.assertIn(
+            "Verification usage (CHOMP-116): requests=2 prompt_tokens=3000 "
+            "completion_tokens=300 total_tokens=3300 cached_tokens=2100 "
+            "cache_hit=70.0%", stderr)
+        self.assertIn("### Verification usage (CHOMP-116)", summary)
+        for text in ("- Requests: 2", "- Prompt tokens: 3000",
+                     "- Completion tokens: 300", "- Total tokens: 3300",
+                     "- Cached tokens (cache hits): 2100 (70.0%"):
+            self.assertIn(text, summary)
+
+    def test_main_logs_partial_usage_when_call_raises(self):
+        discussions = [{"id": "d1", "body": "finding", "notes": []}]
+        llm, replies, resolves, stderr, summary = self._run_main(
+            discussions, [_entry(500, 50, 500, 550)],
+            error=RuntimeError("boom"))
+        self.assertEqual((replies, resolves), ([], []))
+        self.assertIn("requests=1 prompt_tokens=500", stderr)
+        self.assertIn("- Requests: 1", summary)
+        self.assertIn("- Prompt tokens: 500", summary)
+
+    def test_main_summary_write_failure_warns_and_continues(self):
+        discussions = [{"id": "d1", "body": "finding", "notes": []}]
+        resp = ('{"verdicts": [{"id": "d1", "verdict": "ADDRESSED",'
+                ' "reason": "fixed"}]}')
+        _, replies, resolves, stderr, _ = self._run_main(
+            discussions, [_entry(10, 5, 0, 15)], response=resp,
+            summary_is_dir=True)
+        self.assertEqual((replies, resolves), (["d1"], ["d1"]))
+        self.assertIn("WARNING: could not append verification usage",
+                      stderr)
+        self.assertIn("requests=1", stderr)
+
+    def test_zero_items_writes_no_usage_section(self):
+        llm, replies, resolves, stderr, summary = self._run_main([], [])
+        self.assertEqual(llm.call_count, 0)
+        self.assertEqual((replies, resolves), ([], []))
+        self.assertNotIn("Verification usage", stderr)
+        self.assertNotIn("Verification usage", summary)
 
 
 if __name__ == "__main__":
