@@ -147,9 +147,9 @@ description: Run the full Chomp code review locally in this harness: prepare the
 
 - This child executes the stock prompt only.
 - This child runs no CLI process.
-- Locate the installed template with python3.
-- Use `import pr_agent` and print its directory.
-- Read `settings/pr_reviewer_prompts.toml` in that directory.
+- Prompt file: `pr_agent/pr_reviewer_prompts.toml`, beside this SKILL.md.
+- Use the bundled file when it exists.
+- Else locate the installed template with python3: use `import pr_agent`, print its directory, read `settings/pr_reviewer_prompts.toml` there.
 - Read section `[pr_review_prompt]` only.
 - Read the `system=` and `user=` strings from that section.
 - Execute the system prompt verbatim as the child system prompt.

@@ -8,18 +8,22 @@
 #   install.sh [DEST] [--ref REF] [--force] [-h|--help]
 #
 # DEST defaults to $HOME/.agents/skills/chomp-local. The install places
-# SKILL.md and prompts/{correctness,structure,contract}.md under DEST.
+# SKILL.md, prompts/{correctness,structure,contract}.md, and
+# pr_agent/pr_reviewer_prompts.toml plus pr_agent/LICENSE under DEST.
 set -eu
 
 REPO_URL="https://github.com/shippopotamuslabs/chomp-reviewer.git"
 ARCHIVE_BASE="https://github.com/shippopotamuslabs/chomp-reviewer/archive"
+PR_AGENT_REF="${CHOMP_LOCAL_PR_AGENT_REF:-v0.46.0}"
+PR_AGENT_PROMPT_URL_BASE="https://raw.githubusercontent.com/qodo-ai/pr-agent"
 
 usage() {
     cat <<'EOF'
 Usage: install.sh [DEST] [--ref REF] [--force] [-h|--help]
 
 Install the chomp-local skill (SKILL.md plus prompts/correctness.md,
-prompts/structure.md, and prompts/contract.md) into DEST.
+prompts/structure.md, prompts/contract.md, pr_agent/pr_reviewer_prompts.toml,
+and pr_agent/LICENSE) into DEST.
 
 Arguments:
   DEST              Destination directory. When omitted, install.sh uses
@@ -40,6 +44,13 @@ Environment:
   CHOMP_LOCAL_REF       Default ref when --ref is not given.
   CHOMP_LOCAL_TARBALL   Local tarball file, or http(s) URL, to install from
                         instead of downloading from GitHub.
+  CHOMP_LOCAL_PR_AGENT_REF
+                        Pinned upstream pr-agent ref for the bundled prompt
+                        template. Defaults to v0.46.0.
+  CHOMP_LOCAL_PR_AGENT_PROMPT
+                        Local file path, or http(s) URL, for the pr_agent
+                        prompt template, instead of downloading it from the
+                        pinned upstream ref.
 EOF
 }
 
@@ -235,11 +246,55 @@ cp "$STRUCTURE_SRC" "$DEST/prompts/structure.md" \
 cp "$CONTRACT_SRC" "$DEST/prompts/contract.md" \
     || die "failed to copy $DEST/prompts/contract.md"
 
-if command -v python3 >/dev/null 2>&1; then
-    if ! python3 -c 'import pr_agent' >/dev/null 2>&1; then
-        printf 'install.sh: warning: the pr_agent package was not found. The skill PR-Agent-prompt stage needs the pr_agent package templates. Install it with: python3 -m pip install pr-agent\n' >&2
-    fi
+PR_AGENT_PROMPT_FILE="$WORK_DIR/pr_reviewer_prompts.toml"
+
+if [ -n "${CHOMP_LOCAL_PR_AGENT_PROMPT:-}" ]; then
+    case "$CHOMP_LOCAL_PR_AGENT_PROMPT" in
+        http://*|https://*)
+            download_url "$CHOMP_LOCAL_PR_AGENT_PROMPT" "$PR_AGENT_PROMPT_FILE" \
+                || die "failed to download pr_agent prompt template from $CHOMP_LOCAL_PR_AGENT_PROMPT"
+            ;;
+        *)
+            [ -f "$CHOMP_LOCAL_PR_AGENT_PROMPT" ] \
+                || die "CHOMP_LOCAL_PR_AGENT_PROMPT is not an existing file or an http(s) URL: $CHOMP_LOCAL_PR_AGENT_PROMPT"
+            cp "$CHOMP_LOCAL_PR_AGENT_PROMPT" "$PR_AGENT_PROMPT_FILE" \
+                || die "failed to copy pr_agent prompt template from $CHOMP_LOCAL_PR_AGENT_PROMPT"
+            ;;
+    esac
+else
+    PR_AGENT_PROMPT_URL="$PR_AGENT_PROMPT_URL_BASE/$PR_AGENT_REF/pr_agent/settings/pr_reviewer_prompts.toml"
+    download_url "$PR_AGENT_PROMPT_URL" "$PR_AGENT_PROMPT_FILE" \
+        || die "failed to download pr_agent prompt template for ref $PR_AGENT_REF from $PR_AGENT_PROMPT_URL"
 fi
+
+mkdir -p "$DEST/pr_agent" || die "failed to create $DEST/pr_agent"
+
+cp "$PR_AGENT_PROMPT_FILE" "$DEST/pr_agent/pr_reviewer_prompts.toml" \
+    || die "failed to copy $DEST/pr_agent/pr_reviewer_prompts.toml"
+
+cat > "$DEST/pr_agent/LICENSE" <<'EOF'
+MIT License
+
+Copyright (c) 2026 The PR Agent
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+EOF
 
 printf 'Installed chomp-local skill (ref: %s).\n' "$REF"
 printf 'Destination: %s\n' "$DEST"
@@ -248,4 +303,6 @@ printf '  %s\n' "$DEST/SKILL.md"
 printf '  %s\n' "$DEST/prompts/correctness.md"
 printf '  %s\n' "$DEST/prompts/structure.md"
 printf '  %s\n' "$DEST/prompts/contract.md"
+printf '  %s\n' "$DEST/pr_agent/pr_reviewer_prompts.toml"
+printf '  %s\n' "$DEST/pr_agent/LICENSE"
 printf 'Restart your agent session so the skill is picked up.\n'

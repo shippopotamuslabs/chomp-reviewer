@@ -45,6 +45,12 @@ def build_fixture_tarball(path):
     return path
 
 
+PROMPT_TOML_CONTENT = """[pr_review_prompt]
+system = "FIXTURE-SYSTEM-MARKER"
+user = "FIXTURE-USER-MARKER"
+"""
+
+
 class ChompLocalInstallTest(unittest.TestCase):
     def setUp(self):
         self.assertTrue(INSTALLER.is_file(), f"installer missing: {INSTALLER}")
@@ -52,14 +58,18 @@ class ChompLocalInstallTest(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.tmp_path = Path(self.tmp.name)
         self.tarball = build_fixture_tarball(self.tmp_path / "fixture.tar.gz")
+        self.prompt_toml = self.tmp_path / "pr_reviewer_prompts.toml"
+        self.prompt_toml.write_text(PROMPT_TOML_CONTENT, encoding="utf-8")
 
     def run_installer(self, args, extra_env=None):
         import subprocess
 
         env = dict(os.environ)
         env["CHOMP_LOCAL_TARBALL"] = str(self.tarball)
+        env["CHOMP_LOCAL_PR_AGENT_PROMPT"] = str(self.prompt_toml)
         env.pop("CHOMP_LOCAL_DEST", None)
         env.pop("CHOMP_LOCAL_REF", None)
+        env.pop("CHOMP_LOCAL_PR_AGENT_REF", None)
         if extra_env:
             env.update(extra_env)
         return subprocess.run(
@@ -87,6 +97,18 @@ class ChompLocalInstallTest(unittest.TestCase):
             installed = dest / "prompts" / f"{lens}.md"
             self.assertTrue(installed.is_file(), f"missing {installed}")
             self.assertEqual(installed.read_text(encoding="utf-8"), expected)
+
+        installed_prompt = dest / "pr_agent" / "pr_reviewer_prompts.toml"
+        self.assertTrue(installed_prompt.is_file(), f"missing {installed_prompt}")
+        self.assertEqual(
+            installed_prompt.read_bytes(), PROMPT_TOML_CONTENT.encode("utf-8")
+        )
+
+        license_file = dest / "pr_agent" / "LICENSE"
+        self.assertTrue(license_file.is_file(), f"missing {license_file}")
+        license_text = license_file.read_text(encoding="utf-8")
+        self.assertIn("MIT License", license_text)
+        self.assertIn("PR Agent", license_text)
 
     def test_refuses_overwrite_without_force(self):
         dest = self.tmp_path / "dest"
