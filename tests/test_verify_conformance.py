@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Regression tests for .forge/verify.py conformance re-check (FRG-7b).
 
-On re-push, conformance criteria that were "not evident" or
-"contradicted" are re-evaluated with the same final-state evidence the
-finding loop uses. Criteria live in the rollup comment (not resolvable
-threads), so the outcome is posted as ONE summary comment and addressed
-criteria are marked resolved in text.
+On re-push, open conformance criteria ("not evident" / "contradicted")
+from the rollup comment are verdicts in the one batched call (see
+tests/test_verify_batched.py for that coverage); main then posts ONE
+summary comment via post_conformance_recheck with addressed criteria
+marked resolved in text. These tests pin the two live helpers main
+uses directly: load_pending_conformance_criteria and
+post_conformance_recheck (plus the body builder).
 
 Run:  python3 -m unittest discover -s tests -v
 """
@@ -46,19 +48,6 @@ Unrelated changes:
 - misc cleanup
 """
 
-DIFF = """diff --git a/src/forge/loop.py b/src/forge/loop.py
-@@ -1,0 +1,10 @@
-+def recheck(criteria):
-+    return [c for c in criteria]
-diff --git a/src/forge/report.py b/src/forge/report.py
-@@ -1,0 +1,5 @@
-+def report(results):
-+    return results
-diff --git a/other/file.py b/other/file.py
-@@ -1,0 +1,5 @@
-+unrelated change
-"""
-
 
 class ParseConformanceCriteriaTest(unittest.TestCase):
     def test_parses_overall_and_all_statuses(self):
@@ -97,213 +86,140 @@ class ParseConformanceCriteriaTest(unittest.TestCase):
         )
 
 
-class BuildConformancePromptTest(unittest.TestCase):
-    def test_prompt_includes_final_state_evidence(self):
-        # Evidence is built exactly like the finding loop: scoped diff +
-        # final-state block at the new sha.
-        text = ("The loop re-checks criteria on re-push "
-                "(evidence: src/forge/loop.py[1-9])")
-        evidence = verify.select_diff_for_finding(DIFF, text)
-        self.assertIn("recheck", evidence)
-        self.assertNotIn("unrelated change", evidence)
-
-        def fake_fetch(api_url, project, path, ref, token):
-            return ("present", "def recheck(criteria):\n    return 'ground-truth'")
-
-        with mock.patch.object(verify, "fetch_file_at_ref",
-                               side_effect=fake_fetch):
-            final_state = verify.build_final_state_block(
-                "https://example.com/api", 1,
-                verify.extract_focus_files(text), "newsha9", "tok")
-        self.assertIn("ground-truth", final_state)
-        prompt = verify.build_conformance_prompt(
-            text, evidence + "\n\n" + final_state)
-        self.assertIn("The loop re-checks criteria on re-push", prompt)
-        self.assertIn("ground-truth", prompt)
-        self.assertIn("Final file state at newsha9", prompt)
+def _load_kwargs(**overrides):
+    kwargs = dict(
+        platform="gitlab",
+        api_url="https://example.com/api",
+        project_id="1",
+        iid="133",
+        token="tok",
+        gh_api="https://api.github.com",
+        gh_repo="o/r",
+        gh_token="ghtok",
+    )
+    kwargs.update(overrides)
+    return kwargs
 
 
-class ParseVerdictResponseTest(unittest.TestCase):
-    def test_plain_json(self):
-        verdict, reason = verify.parse_verdict_response(
-            '{"verdict": "ADDRESSED", "reason": "fix present"}')
-        self.assertEqual((verdict, reason), ("ADDRESSED", "fix present"))
+class LoadPendingConformanceCriteriaTest(unittest.TestCase):
+    def test_gitlab_rollup_returns_open_criteria_only(self):
+        with mock.patch.object(verify, "gitlab_request",
+                               return_value=[{"body": ROLLUP}]):
+            pending = verify.load_pending_conformance_criteria(
+                **_load_kwargs())
+        self.assertEqual([c["status"] for c in pending],
+                         ["not evident", "contradicted"])
+        self.assertEqual(pending[0]["criterion"],
+                         "The loop re-checks criteria on re-push")
+        self.assertEqual(pending[0]["evidence"], "src/forge/loop.py[1-9]")
 
-    def test_fenced_json(self):
-        verdict, _ = verify.parse_verdict_response(
-            '```json\n{"verdict": "NOT_ADDRESSED", "reason": "still missing"}\n```')
-        self.assertEqual(verdict, "NOT_ADDRESSED")
+    def test_no_section_returns_empty(self):
+        with mock.patch.object(verify, "gitlab_request",
+                               return_value=[{"body": "no conformance"}]):
+            self.assertEqual(
+                verify.load_pending_conformance_criteria(**_load_kwargs()),
+                [])
 
-    def test_invalid_json_is_not_addressed(self):
-        verdict, reason = verify.parse_verdict_response("not json at all")
-        self.assertEqual(verdict, "NOT_ADDRESSED")
-        self.assertTrue(reason)
+    def test_no_linked_ticket_returns_empty(self):
+        rollup = ROLLUP.replace("Overall: partial", "Overall: no linked ticket")
+        with mock.patch.object(verify, "gitlab_request",
+                               return_value=[{"body": rollup}]):
+            self.assertEqual(
+                verify.load_pending_conformance_criteria(**_load_kwargs()),
+                [])
 
-    def test_unknown_verdict_is_not_addressed(self):
-        verdict, _ = verify.parse_verdict_response(
-            '{"verdict": "MAYBE", "reason": "unsure"}')
-        self.assertEqual(verdict, "NOT_ADDRESSED")
+    def test_all_addressed_returns_empty(self):
+        rollup = (ROLLUP.replace("[not evident]", "[addressed]")
+                  .replace("[contradicted]", "[addressed]"))
+        with mock.patch.object(verify, "gitlab_request",
+                               return_value=[{"body": rollup}]):
+            self.assertEqual(
+                verify.load_pending_conformance_criteria(**_load_kwargs()),
+                [])
+
+    def test_github_rollup_returns_open_criteria(self):
+        with mock.patch.object(verify.github_backend,
+                               "find_marker_comment",
+                               return_value={"body": ROLLUP}):
+            pending = verify.load_pending_conformance_criteria(
+                **_load_kwargs(platform="github"))
+        self.assertEqual(len(pending), 2)
 
 
-def _recheck_kwargs(**overrides):
+RESULTS = [
+    {"criterion": "The loop re-checks criteria on re-push",
+     "status": "not evident", "verdict": "ADDRESSED",
+     "reason": "loop now re-checks"},
+    {"criterion": "All criteria report success",
+     "status": "contradicted", "verdict": "NOT_ADDRESSED",
+     "reason": "report still wrong"},
+]
+
+
+def _post_kwargs(**overrides):
     kwargs = dict(
         platform="gitlab",
         api_url="https://example.com/api",
         project_id="1",
         iid="133",
         sha="newsha9000",
-        diff=DIFF,
         token="tok",
         gh_api="https://api.github.com",
         gh_repo="o/r",
         gh_token="ghtok",
-        api_key="key",
-        model="model",
+        results=RESULTS,
         dry_run=False,
     )
     kwargs.update(overrides)
     return kwargs
 
 
-class VerifyConformanceRecheckTest(unittest.TestCase):
-    def _gitlab_notes(self, *args, **kwargs):
-        # GET call from get_rollup_body_gitlab; POST handled separately.
-        if args[0] == "GET":
-            return [{"body": ROLLUP}]
-        self.posted.append(kwargs.get("data") or args)
-        return {}
-
-    def test_addressed_and_open_classified_in_one_post(self):
-        self.posted = []
-        llm = [
-            '{"verdict": "ADDRESSED", "reason": "loop now re-checks"}',
-            '{"verdict": "NOT_ADDRESSED", "reason": "report still wrong"}',
-        ]
-        with mock.patch.object(verify, "gitlab_request",
-                               side_effect=self._gitlab_notes), \
-             mock.patch.object(verify, "fetch_file_at_ref",
-                               return_value=("unknown", "")), \
-             mock.patch.object(verify, "run_verdict_call",
-                               side_effect=llm):
-            failed = verify.verify_conformance_recheck(
-                **_recheck_kwargs())
-        self.assertFalse(failed)
-        # Exactly ONE summary post for both criteria.
-        self.assertEqual(len(self.posted), 1)
-        body = self.posted[0]["body"]
+class BuildConformanceRecheckBodyTest(unittest.TestCase):
+    def test_addressed_resolved_open_still_listed(self):
+        body = verify.build_conformance_recheck_body("newsha9000", RESULTS)
         self.assertIn("Chomp conformance re-check at `newsha90`", body)
         self.assertIn("RESOLVED [not evident]", body)
         self.assertIn("STILL OPEN [contradicted]", body)
-        # The already-addressed criterion is not re-evaluated.
-        self.assertNotIn("blocks merge on failure", body)
+        self.assertIn("loop now re-checks", body)
 
-    def test_no_section_is_noop_without_post(self):
-        with mock.patch.object(verify, "gitlab_request",
-                               return_value=[{"body": "no conformance here"}]), \
-             mock.patch.object(verify, "run_verdict_call") as llm:
-            failed = verify.verify_conformance_recheck(
-                **_recheck_kwargs())
-        self.assertFalse(failed)
-        llm.assert_not_called()
 
-    def test_no_linked_ticket_is_noop(self):
-        rollup = ROLLUP.replace("Overall: partial", "Overall: no linked ticket")
-        with mock.patch.object(verify, "gitlab_request",
-                               return_value=[{"body": rollup}]), \
-             mock.patch.object(verify, "run_verdict_call") as llm:
-            failed = verify.verify_conformance_recheck(
-                **_recheck_kwargs())
-        self.assertFalse(failed)
-        llm.assert_not_called()
-
-    def test_all_addressed_is_noop(self):
-        rollup = (ROLLUP.replace("[not evident]", "[addressed]")
-                  .replace("[contradicted]", "[addressed]"))
-        with mock.patch.object(verify, "gitlab_request",
-                               return_value=[{"body": rollup}]), \
-             mock.patch.object(verify, "run_verdict_call") as llm:
-            failed = verify.verify_conformance_recheck(
-                **_recheck_kwargs())
-        self.assertFalse(failed)
-        llm.assert_not_called()
-
-    def test_dry_run_reports_without_posting(self):
+class PostConformanceRecheckTest(unittest.TestCase):
+    def test_gitlab_posts_one_summary_comment(self):
         posted = []
-        with mock.patch.object(verify, "gitlab_request") as gl:
-            def fake_gitlab(method, *args, **kwargs):
-                if method == "GET":
-                    return [{"body": ROLLUP}]
-                posted.append(kwargs.get("data"))
-                return {}
-            gl.side_effect = fake_gitlab
-            with mock.patch.object(verify, "fetch_file_at_ref",
-                                   return_value=("unknown", "")), \
-                 mock.patch.object(verify, "run_verdict_call",
-                                   return_value='{"verdict": "ADDRESSED", "reason": "ok"}'):
-                failed = verify.verify_conformance_recheck(
-                    **_recheck_kwargs(dry_run=True))
-        self.assertFalse(failed)
-        self.assertEqual(posted, [])
-
-    def test_post_failure_returns_true(self):
-        def fake_gitlab(method, *args, **kwargs):
-            if method == "GET":
-                return [{"body": ROLLUP}]
-            raise RuntimeError("403 Forbidden")
-        with mock.patch.object(verify, "gitlab_request",
-                               side_effect=fake_gitlab), \
-             mock.patch.object(verify, "fetch_file_at_ref",
-                               return_value=("unknown", "")), \
-             mock.patch.object(verify, "run_verdict_call",
-                               return_value='{"verdict": "ADDRESSED", "reason": "ok"}'):
-            failed = verify.verify_conformance_recheck(
-                **_recheck_kwargs())
-        self.assertTrue(failed)
-
-    def test_llm_failure_skips_criterion_fail_soft(self):
-        posted = []
-
-        def fake_gitlab(method, *args, **kwargs):
-            if method == "GET":
-                return [{"body": ROLLUP}]
-            posted.append(kwargs.get("data"))
-            return {}
-
-        llm = [RuntimeError("boom"),
-               '{"verdict": "NOT_ADDRESSED", "reason": "still open"}']
-        with mock.patch.object(verify, "gitlab_request",
-                               side_effect=fake_gitlab), \
-             mock.patch.object(verify, "fetch_file_at_ref",
-                               return_value=("unknown", "")), \
-             mock.patch.object(verify, "run_verdict_call",
-                               side_effect=llm):
-            failed = verify.verify_conformance_recheck(
-                **_recheck_kwargs())
+        with mock.patch.object(
+                verify, "gitlab_request",
+                side_effect=lambda method, url, token, **kw: (
+                    posted.append(kw.get("data")) or {})):
+            failed = verify.post_conformance_recheck(**_post_kwargs())
         self.assertFalse(failed)
         self.assertEqual(len(posted), 1)
-        # Only the successfully evaluated criterion is reported.
-        self.assertNotIn("re-checks criteria", posted[0]["body"])
+        self.assertIn("RESOLVED [not evident]", posted[0]["body"])
         self.assertIn("STILL OPEN [contradicted]", posted[0]["body"])
 
     def test_github_posts_one_issue_comment(self):
         posted = []
-        with mock.patch.object(verify.github_backend,
-                               "find_marker_comment",
-                               return_value={"body": ROLLUP}), \
-             mock.patch.object(verify.github_backend,
-                               "fetch_file_at_ref",
-                               return_value=("unknown", "")), \
-             mock.patch.object(verify.github_backend,
-                               "github_request",
-                               side_effect=lambda *a, **k: posted.append(
-                                   k.get("data")) or {}), \
-             mock.patch.object(verify, "run_verdict_call",
-                               return_value='{"verdict": "ADDRESSED", "reason": "ok"}'):
-            failed = verify.verify_conformance_recheck(
-                **_recheck_kwargs(platform="github"))
+        with mock.patch.object(
+                verify.github_backend, "github_request",
+                side_effect=lambda *a, **k: posted.append(
+                    k.get("data")) or {}):
+            failed = verify.post_conformance_recheck(
+                **_post_kwargs(platform="github"))
         self.assertFalse(failed)
         self.assertEqual(len(posted), 1)
         self.assertIn("Chomp conformance re-check", posted[0]["body"])
+
+    def test_dry_run_reports_without_posting(self):
+        with mock.patch.object(verify, "gitlab_request") as gl:
+            failed = verify.post_conformance_recheck(
+                **_post_kwargs(dry_run=True))
+        self.assertFalse(failed)
+        gl.assert_not_called()
+
+    def test_post_failure_returns_true(self):
+        with mock.patch.object(verify, "gitlab_request",
+                               side_effect=RuntimeError("403 Forbidden")):
+            failed = verify.post_conformance_recheck(**_post_kwargs())
+        self.assertTrue(failed)
 
 
 if __name__ == "__main__":
