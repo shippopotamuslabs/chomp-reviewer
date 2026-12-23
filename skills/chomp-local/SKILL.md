@@ -63,9 +63,8 @@ description: Run the full Chomp code review locally in this harness: prepare the
 - Changed files: `git diff --name-status <base>...HEAD`.
 - Add working-tree state when the working tree is in scope.
 - Repo map: `git ls-files` output for tracked files at HEAD.
-- Contract entry: default entry file is `AGENTS.md`.
-- See `agent/src/contract.rs:19` for the entry file.
-- See line 20 for the 2000-line cap.
+- Contract entry: default entry file is `AGENTS.md`, capped at 2000 lines.
+- In this repo, see `agent/src/contract.rs:19-20` for those defaults.
 - Read the entry from the BASE ref only.
 - Use `git show <base>:AGENTS.md` for that read.
 - Never read the entry from HEAD for the contract channel.
@@ -108,7 +107,9 @@ description: Run the full Chomp code review locally in this harness: prepare the
 
 ### Correctness child
 
-- Embed `agent/prompts/correctness.md` verbatim in the brief.
+- Prompt file: `prompts/correctness.md`, beside this SKILL.md.
+- In this repo, that file is `agent/prompts/correctness.md`.
+- Embed the prompt file verbatim in the brief.
 - Read that prompt file at run time.
 - Never paraphrase that prompt.
 - Never copy its text into this skill.
@@ -122,7 +123,9 @@ description: Run the full Chomp code review locally in this harness: prepare the
 ### Structure child
 
 - Use the same shape and rules as the correctness child.
-- Embed `agent/prompts/structure.md` verbatim in the brief.
+- Prompt file: `prompts/structure.md`, beside this SKILL.md.
+- In this repo, that file is `agent/prompts/structure.md`.
+- Embed the prompt file verbatim in the brief.
 - Read that prompt file at run time.
 - Never paraphrase that prompt or copy its text into this skill.
 - Brief adds the work dir path, `mr.diff` path, and changed-file list.
@@ -130,7 +133,9 @@ description: Run the full Chomp code review locally in this harness: prepare the
 ### Contract child
 
 - Use the same shape and rules as the correctness child.
-- Embed `agent/prompts/contract.md` verbatim in the brief.
+- Prompt file: `prompts/contract.md`, beside this SKILL.md.
+- In this repo, that file is `agent/prompts/contract.md`.
+- Embed the prompt file verbatim in the brief.
 - Read that prompt file at run time.
 - Never paraphrase that prompt or copy its text into this skill.
 - Add the contract entry text from step 4 to the brief.
