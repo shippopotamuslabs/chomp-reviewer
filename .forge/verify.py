@@ -29,7 +29,8 @@ import urllib.parse
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from openrouter_client import (get_model, call_openrouter_with_tools,
-                               get_verify_reasoning_effort)
+                               get_verify_reasoning_effort,
+                               usage_token_count)
 import github_backend
 
 
@@ -561,6 +562,7 @@ FETCH_DIFF_MAX_ROUNDS = 6
 # Batched verify run (CHOMP-116): one call verdicts every open item,
 # so the fetch budget is larger than the per-finding cap above.
 VERIFY_FETCH_CALL_CAP = 12
+VERIFY_FETCH_ABSOLUTE_CAP = 40
 VERIFY_FETCH_MAX_ROUNDS = 8
 
 FETCH_DIFF_TOOL = {
@@ -572,8 +574,8 @@ FETCH_DIFF_TOOL = {
             "mode=diff (default): the diff hunks for a file changed in "
             "this PR; only files in the changed-file list can be fetched "
             "this way. mode=content: the file's full content at the PR "
-            "head; any repo-relative path may be fetched this way, "
-            "including files this PR did not change."
+            "head; only cited or changed files may be fetched this way, "
+            "including a cited file this PR did not change."
         ),
         "parameters": {
             "type": "object",
@@ -674,17 +676,20 @@ class FetchDiffTool:
 
     Diff mode keeps the CHOMP-101 closed set (changed files only,
     hunks from the same diff). Content mode serves a file's full
-    content at head via the injected fetcher, unrestricted by the
-    changed list. Cached per (mode, path); every call counts toward
-    the cap; every failure is a soft error string.
+    content at head via the injected fetcher, restricted to the
+    changed list plus cited content_paths. Cached per (mode, path);
+    every call counts toward the cap; every failure is a soft error.
     """
 
     def __init__(self, diff, changed_files, cap=FETCH_DIFF_CALL_CAP,
-                 content_fetcher=None):
+                 content_fetcher=None, content_paths=None):
         self._sections = {}
         for new_path, section in split_diff_sections(diff):
             self._sections.setdefault(new_path, section)
         self._changed = list(changed_files)
+        self._allowed_content = list(dict.fromkeys(
+            self._changed + list(content_paths or [])))
+        self._allowed_content_set = set(self._allowed_content)
         self._cap = cap
         self._content_fetcher = content_fetcher
         self._cache = {}
@@ -718,23 +723,19 @@ class FetchDiffTool:
         matched = self._exact_match(requested)
         if matched is not None:
             self.served.append(matched)
-            key = ("diff", matched)
-            if key not in self._cache:
-                self._cache[key] = self._serve(matched)
-            return self._cache[key]
+            return self._cached(("diff", matched),
+                                lambda: self._serve(matched))
         ranked = rank_paths_bm25(requested, self._changed)
         if ranked and ranked[0][1] > 0 and is_plausible_path_match(
                 requested, ranked[0][0], self._changed):
             matched = ranked[0][0]
             self.served.append(matched)
             self.fallbacks.append((requested, matched))
-            text = (f"[fetch_diff: no exact match for {requested!r}; "
-                    f"closest changed file is {matched!r} — showing its "
-                    f"diff]\n" + self._serve(matched))
-            key = ("diff", matched)
-            if key not in self._cache:
-                self._cache[key] = text
-            return self._cache[key]
+            notice = (f"[fetch_diff: no exact match for {requested!r}; "
+                      f"closest changed file is {matched!r} — showing its "
+                      f"diff]\n")
+            return notice + self._cached(
+                ("diff", matched), lambda: self._serve(matched))
         self.misses.append(requested)
         closest = ", ".join(path for path, _ in ranked[:3]) or "(none)"
         return (f"ERROR: {requested!r} is not a file changed in this PR, "
@@ -742,6 +743,11 @@ class FetchDiffTool:
                 f"candidates: {closest}. Retry with an exact path from "
                 "the changed-file list in the prompt, or judge from the "
                 "evidence shown.")
+
+    def _cached(self, key, producer):
+        if key not in self._cache:
+            self._cache[key] = producer()
+        return self._cache[key]
 
     def _serve_content(self, requested):
         if requested.startswith("/") or ".." in requested.split("/"):
@@ -752,21 +758,51 @@ class FetchDiffTool:
             return ("ERROR: fetch_diff mode=content is unavailable in "
                     "this run (no content fetcher configured). Judge "
                     "from the diff shown.")
-        key = ("content", requested)
-        if key in self._cache:
-            return self._cache[key]
-        status, text = self._content_fetcher(requested)
-        if status == "present":
-            self.served.append(requested)
-            result = truncate_marked(text or "", FINAL_STATE_BUDGET_CHARS)
-        elif status == "absent":
-            self.served.append(requested)
-            result = "[file absent at head]"
+        allowed = self._allowed_content
+        prefix = ""
+        resolved = None
+        if requested in self._allowed_content_set:
+            resolved = requested
         else:
-            result = (f"ERROR: file state unavailable for {requested!r} "
-                      "— judge from the diff shown.")
-        self._cache[key] = result
-        return result
+            suffix = [p for p in allowed
+                      if p.endswith("/" + requested)]
+            if len(suffix) == 1:
+                resolved = suffix[0]
+                prefix = (f"[fetch_diff: resolved {requested!r} to "
+                          f"{resolved!r}]\n")
+            else:
+                ranked = rank_paths_bm25(requested, allowed)
+                if ranked and ranked[0][1] > 0 and is_plausible_path_match(
+                        requested, ranked[0][0], allowed):
+                    resolved = ranked[0][0]
+                    self.fallbacks.append((requested, resolved))
+                    prefix = (f"[fetch_diff: no exact match for "
+                              f"{requested!r}; closest cited or changed "
+                              f"file is {resolved!r} — showing its "
+                              f"content]\n")
+                else:
+                    self.misses.append(requested)
+                    closest = ", ".join(p for p, _ in ranked[:3]) or "(none)"
+                    return (f"ERROR: {requested!r} is not a cited or "
+                            "changed file, and no cited or changed file "
+                            "is a close match. Closest candidates: "
+                            f"{closest}. Retry with an exact cited or "
+                            "changed-file path from the prompt, or "
+                            "judge from the evidence shown.")
+        result = self._cached(("content", resolved),
+                              lambda: self._fetch_content(resolved))
+        return prefix + result
+
+    def _fetch_content(self, resolved):
+        status, text = self._content_fetcher(resolved)
+        if status == "present":
+            self.served.append(resolved)
+            return truncate_marked(text or "", FINAL_STATE_BUDGET_CHARS)
+        if status == "absent":
+            self.served.append(resolved)
+            return "[file absent at head]"
+        return (f"ERROR: file state unavailable for {resolved!r} "
+                "— judge from the diff shown.")
 
     def _exact_match(self, requested):
         """Exact changed path, or a unique suffix (partial-path) match."""
@@ -807,10 +843,14 @@ def run_verdict_call(api_key, model, prompt, diff, changed_files):
 
 def run_batched_verdict_call(api_key, model, prompt, diff, changed_files,
                              content_fetcher=None, reasoning_effort=None,
-                             usage_sink=None):
+                             usage_sink=None, content_paths=None,
+                             fetch_cap=None):
     """The one batched verdict call for a push (CHOMP-116)."""
-    tool = FetchDiffTool(diff, changed_files, cap=VERIFY_FETCH_CALL_CAP,
-                         content_fetcher=content_fetcher)
+    tool = FetchDiffTool(diff, changed_files,
+                         cap=VERIFY_FETCH_CALL_CAP
+                         if fetch_cap is None else fetch_cap,
+                         content_fetcher=content_fetcher,
+                         content_paths=content_paths)
     response = call_openrouter_with_tools(
         api_key, model, prompt, [FETCH_DIFF_TOOL], tool,
         max_tool_rounds=VERIFY_FETCH_MAX_ROUNDS,
@@ -828,8 +868,7 @@ def summarize_verification_usage(entries):
         total = 0
         for entry in entries:
             value = entry.get(key) if isinstance(entry, dict) else None
-            if isinstance(value, (int, float)) and not isinstance(value, bool):
-                total += int(value)
+            total += usage_token_count(value)
         return total
 
     prompt_tokens = _sum("prompt_tokens")
@@ -1021,12 +1060,15 @@ def parse_verdict_response(response):
     return verdict, reason
 
 
+BATCHED_EVIDENCE_GUIDANCE = """- No diff hunks or file contents are shown initially; only the finding bodies and the changed-file names are shown. Before verdicting an item, fetch mode=diff for a changed file the body names in prose and for a conventional companion of a cited file (the src/test counterpart of a src/main file, and vice versa) when the verdict turns on it.
+- A value built by interpolation or concatenation from a named constant (for example "...{${SomeConstant}}") derives from that constant; it is not a hardcoded literal."""
+
 BATCHED_FETCH_GUIDANCE = (
     "- Use fetch_diff to pull evidence you have not been shown. "
     "mode=diff (default) serves the hunks of a file in the changed-file "
     "list below. mode=content serves a file's full content at the PR "
-    "head and accepts any repo-relative path, including a cited file "
-    "this PR did not change.\n"
+    "head and serves only cited or changed files, including a cited "
+    "file this PR did not change.\n"
     "- Before verdicting an item whose cited code's presence is in "
     "question, fetch mode=content for the cited file. A changed file "
     "whose content no fetch has shown must not be described as "
@@ -1055,7 +1097,7 @@ For each finding, determine whether it has been ADDRESSED by the changes on the 
 - NOT_ADDRESSED: the problem is still present, or you cannot determine from the evidence alone.
 - Line overlap alone is NOT sufficient — verify the semantic fix. If the finding was "missing null check" and the code touches that line without adding a null check, it is NOT_ADDRESSED.
 - The diff is net vs target: code the MR added and then removed shows NO removal hunk. A file's final state (fetch_diff mode=content) is ground truth for whether cited code still exists — absence in the final state plus the fix present elsewhere is ADDRESSED, even when the diff shows no removal.
-{VERDICT_EVIDENCE_GUIDANCE}
+{BATCHED_EVIDENCE_GUIDANCE}
 {BATCHED_FETCH_GUIDANCE}
 
 ## Output
@@ -1105,7 +1147,8 @@ def parse_batched_verdicts(response, expected_ids):
             continue
         verdict = ("ADDRESSED" if entry.get("verdict") == "ADDRESSED"
                    else "NOT_ADDRESSED")
-        found[entry_id] = (verdict, entry.get("reason") or "")
+        reason = entry.get("reason")
+        found[entry_id] = (verdict, reason if isinstance(reason, str) else "")
     missing = [i for i in expected if i not in found]
     return found, missing
 
@@ -1371,13 +1414,21 @@ def main():
                 return fetch_file_at_ref(api_url, project_id, path,
                                          args.sha, gitlab_token)
         prompt = build_batched_verify_prompt(items, changed_files)
+        cited_paths = []
+        for item in items:
+            for path in evidence_files(item["body"], diff):
+                if path not in cited_paths:
+                    cited_paths.append(path)
+        fetch_cap = min(VERIFY_FETCH_ABSOLUTE_CAP,
+                        max(VERIFY_FETCH_CALL_CAP, 2 * len(items)))
         # Lazy: only a run that calls the model needs the effort.
         effort = get_verify_reasoning_effort()
         usage_entries = []
         try:
             response = run_batched_verdict_call(
                 api_key, model, prompt, diff, changed_files,
-                content_fetcher, effort, usage_sink=usage_entries)
+                content_fetcher, effort, usage_sink=usage_entries,
+                content_paths=cited_paths, fetch_cap=fetch_cap)
         except Exception as e:
             # Parity with the old per-item handling: log, leave every
             # item open, post nothing, and do not exit 1 for this alone.

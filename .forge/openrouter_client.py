@@ -147,11 +147,18 @@ def _rate_limit_delay(attempt, error):
     return delay
 
 
-def _usage_int(value):
+def usage_token_count(value):
     """Int token count, or 0 for missing/null/non-numeric values."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return 0
     return int(value)
+
+
+def _resolve_reasoning_effort(reasoning_effort):
+    """Resolve the reasoning-effort override: verbatim, else producer default."""
+    if reasoning_effort is not None:
+        return reasoning_effort
+    return get_reasoning_effort()
 
 
 def _record_usage(usage_sink, response):
@@ -167,18 +174,19 @@ def _record_usage(usage_sink, response):
     try:
         usage = response.get("usage") if isinstance(response, dict) else None
         if isinstance(usage, dict):
-            entry["prompt_tokens"] = _usage_int(usage.get("prompt_tokens"))
-            entry["completion_tokens"] = _usage_int(
+            entry["prompt_tokens"] = usage_token_count(
+                usage.get("prompt_tokens"))
+            entry["completion_tokens"] = usage_token_count(
                 usage.get("completion_tokens"))
             total = usage.get("total_tokens")
             entry["total_tokens"] = (
-                _usage_int(total)
+                usage_token_count(total)
                 if isinstance(total, (int, float))
                 and not isinstance(total, bool)
                 else entry["prompt_tokens"] + entry["completion_tokens"])
             details = usage.get("prompt_tokens_details")
             if isinstance(details, dict):
-                entry["cached_tokens"] = _usage_int(
+                entry["cached_tokens"] = usage_token_count(
                     details.get("cached_tokens"))
     except Exception:
         pass
@@ -247,9 +255,7 @@ def call_openrouter(api_key, model, prompt, max_tokens=MAX_TOKENS,
         "messages": [{"role": "user", "content": prompt}],
         "max_tokens": max_tokens,
         "temperature": 0.1,
-        "reasoning": {"effort": reasoning_effort
-                      if reasoning_effort is not None
-                      else get_reasoning_effort()},
+        "reasoning": {"effort": _resolve_reasoning_effort(reasoning_effort)},
     }
     provider = provider_filter(model)
     if provider is not None:
@@ -301,8 +307,7 @@ def call_openrouter_with_tools(api_key, model, prompt, tools, tool_handler,
     failure, like call_openrouter.
     """
     messages = [{"role": "user", "content": prompt}]
-    effort = (reasoning_effort if reasoning_effort is not None
-              else get_reasoning_effort())
+    effort = _resolve_reasoning_effort(reasoning_effort)
 
     def payload(with_tools):
         data = {
