@@ -124,7 +124,8 @@ class FetchContentToolTest(unittest.TestCase):
             return ("present", f"content of {path}")
 
         tool = verify.FetchDiffTool(DIFF, CHANGED, cap=2,
-                                    content_fetcher=fetcher)
+                                    content_fetcher=fetcher,
+                                    content_paths=["a.kt", "b.kt"])
         self.assertIn("content of a.kt",
                       tool("fetch_diff", {"path": "a.kt", "mode": "content"}))
         self.assertIn("content of b.kt",
@@ -135,7 +136,8 @@ class FetchContentToolTest(unittest.TestCase):
         self.assertEqual(calls, ["a.kt", "b.kt"])
 
         tool = verify.FetchDiffTool(DIFF, CHANGED, cap=12,
-                                    content_fetcher=fetcher)
+                                    content_fetcher=fetcher,
+                                    content_paths=["a.kt"])
         first = tool("fetch_diff", {"path": "a.kt", "mode": "content"})
         second = tool("fetch_diff", {"path": "a.kt", "mode": "content"})
         self.assertEqual(first, second)
@@ -145,7 +147,8 @@ class FetchContentToolTest(unittest.TestCase):
     def test_content_absent_unknown_and_bad_paths_are_soft(self):
         states = {"gone.kt": ("absent", ""), "shaky.kt": ("unknown", "")}
         tool = verify.FetchDiffTool(
-            DIFF, CHANGED, content_fetcher=lambda p: states[p])
+            DIFF, CHANGED, content_fetcher=lambda p: states[p],
+            content_paths=["gone.kt", "shaky.kt"])
         self.assertEqual(tool("fetch_diff", {"path": "gone.kt",
                                              "mode": "content"}),
                          "[file absent at head]")
@@ -158,6 +161,90 @@ class FetchContentToolTest(unittest.TestCase):
         bare = verify.FetchDiffTool(DIFF, CHANGED)
         self.assertTrue(bare("fetch_diff", {"path": CITED,
                                             "mode": "content"}).startswith("ERROR"))
+
+    def _counting_fetcher(self, calls, result=("present", "BODY")):
+        def fetcher(path):
+            calls.append(path)
+            return result
+        return fetcher
+
+    def test_outside_cited_and_changed_errors_without_fetching(self):
+        calls = []
+        tool = verify.FetchDiffTool(DIFF, CHANGED,
+                                    content_fetcher=self._counting_fetcher(calls))
+        result = tool("fetch_diff", {"path": "src/Secret.kt",
+                                     "mode": "content"})
+        self.assertTrue(result.startswith("ERROR"))
+        self.assertIn("not a cited or changed file", result)
+        self.assertEqual(calls, [])
+
+    def test_cited_non_changed_path_allowed_via_content_paths(self):
+        calls = []
+        tool = verify.FetchDiffTool(
+            DIFF, CHANGED,
+            content_fetcher=self._counting_fetcher(calls),
+            content_paths=["src/Unchanged.kt"])
+        result = tool("fetch_diff", {"path": "src/Unchanged.kt",
+                                     "mode": "content"})
+        self.assertIn("BODY", result)
+        self.assertEqual(calls, ["src/Unchanged.kt"])
+
+    def test_bare_filename_suffix_resolves_with_note(self):
+        calls = []
+        tool = verify.FetchDiffTool(DIFF, CHANGED,
+                                    content_fetcher=self._counting_fetcher(calls))
+        result = tool("fetch_diff", {"path": "Widget.kt",
+                                     "mode": "content"})
+        self.assertIn("resolved", result)
+        self.assertIn(CITED, result)
+        self.assertEqual(calls, [CITED])
+
+    def test_plausible_path_bm25_resolves_with_notice(self):
+        calls = []
+        tool = verify.FetchDiffTool(
+            DIFF, ["src/main/Widget.kt", OTHER],
+            content_fetcher=self._counting_fetcher(calls))
+        result = tool("fetch_diff", {"path": "src/Widget.kt",
+                                     "mode": "content"})
+        self.assertIn("closest cited or changed file is", result)
+        self.assertIn("BODY", result)
+        self.assertEqual(calls, ["src/main/Widget.kt"])
+
+    def test_garbage_path_errors_with_candidates_not_absence(self):
+        calls = []
+        tool = verify.FetchDiffTool(DIFF, CHANGED,
+                                    content_fetcher=self._counting_fetcher(calls))
+        result = tool("fetch_diff", {"path": "totally/BogusPath.zzz",
+                                     "mode": "content"})
+        self.assertTrue(result.startswith("ERROR"))
+        self.assertIn("Closest candidates:", result)
+        self.assertNotIn("[file absent at head]", result)
+        self.assertEqual(calls, [])
+
+    def test_resolved_but_deleted_cited_file_is_absence(self):
+        calls = []
+        tool = verify.FetchDiffTool(
+            DIFF, CHANGED,
+            content_fetcher=self._counting_fetcher(calls, ("absent", "")),
+            content_paths=["src/Gone.kt"])
+        result = tool("fetch_diff", {"path": "src/Gone.kt",
+                                     "mode": "content"})
+        self.assertEqual(result, "[file absent at head]")
+        self.assertEqual(calls, ["src/Gone.kt"])
+
+
+class DiffCacheNoticeTest(unittest.TestCase):
+    def test_fallback_notice_not_cached_and_exact_stays_clean(self):
+        fudged = "app/src/Widget.kt"
+        tool = verify.FetchDiffTool(DIFF, CHANGED, cap=12)
+        fallback = tool("fetch_diff", {"path": fudged})
+        self.assertIn("no exact match", fallback)
+        self.assertIn("FIX-HUNK", tool("fetch_diff", {"path": OTHER}))
+        exact = tool("fetch_diff", {"path": CITED})
+        self.assertNotIn("no exact match", exact)
+        again = tool("fetch_diff", {"path": fudged})
+        self.assertIn("no exact match", again)
+        self.assertIn(fudged, again)
 
 
 class ParserTest(unittest.TestCase):
@@ -181,6 +268,18 @@ class ParserTest(unittest.TestCase):
         self.assertEqual(found["b"][0], "ADDRESSED")
         self.assertEqual(missing, [])
 
+    def test_non_string_reasons_become_empty(self):
+        resp = json.dumps({"verdicts": [
+            {"id": "a", "verdict": "ADDRESSED", "reason": 42},
+            {"id": "b", "verdict": "ADDRESSED", "reason": {"x": 1}},
+            {"id": "c", "verdict": "ADDRESSED", "reason": True},
+        ]})
+        found, missing = verify.parse_batched_verdicts(resp, ["a", "b", "c"])
+        self.assertEqual(found["a"], ("ADDRESSED", ""))
+        self.assertEqual(found["b"], ("ADDRESSED", ""))
+        self.assertEqual(found["c"], ("ADDRESSED", ""))
+        self.assertEqual(missing, [])
+
 
 class PromptShapeTest(unittest.TestCase):
     def test_t7_rules_first_full_body_and_schema(self):
@@ -194,6 +293,12 @@ class PromptShapeTest(unittest.TestCase):
         self.assertIn(body, prompt)
         self.assertIn("mode=content", prompt)
         self.assertIn("mode=diff", prompt)
+        self.assertIn("No diff hunks or file contents are shown initially",
+                      prompt)
+        self.assertIn("names in prose", prompt)
+        self.assertIn("conventional companion of a cited file", prompt)
+        self.assertIn("cited or changed files", prompt)
+        self.assertNotIn("evidence shows the finding's cited files", prompt)
         self.assertIn('"verdicts"', prompt)
         self.assertIn("### Finding conformance:0", prompt)
 
@@ -259,6 +364,44 @@ class MainBatchedTest(unittest.TestCase):
         self.assertEqual(llm.call_count, 1)
         self.assertEqual(replies, ["d1"])
         self.assertEqual(resolves, ["d1"])
+
+    def test_fetch_cap_scales_and_cited_paths_passed(self):
+        discussions = [
+            {"id": f"d{i}",
+             "body": "finding Fix Focus Areas - src/Unchanged.kt[1-2]",
+             "notes": []} for i in range(10)]
+        env = {
+            "FORGE_PLATFORM": "gitlab",
+            "OPENROUTER_API_KEY": "key",
+            "PR_AGENT_GITLAB_TOKEN": "tok",
+            "CI_API_V4_URL": "https://gitlab.example/api/v4",
+            "CI_PROJECT_ID": "1",
+            "FORGE_MODEL": "model",
+            "CHOMP_VERIFY_REASONING_EFFORT": "high",
+        }
+        captured = {}
+
+        def fake_batched(*args, **kwargs):
+            captured.update(kwargs)
+            return '{"verdicts": []}'
+
+        with tempfile.TemporaryDirectory() as td:
+            diff_path = os.path.join(td, "mr.diff")
+            with open(diff_path, "w") as f:
+                f.write(DIFF)
+            argv = ["verify.py", "--iid", "7", "--sha", SHA,
+                    "--diff", diff_path]
+            with mock.patch.dict(os.environ, env, clear=True), \
+                 mock.patch("sys.argv", argv), \
+                 mock.patch.object(verify, "gitlab_request",
+                                   side_effect=_fake_gitlab), \
+                 mock.patch.object(verify, "get_forge_discussions",
+                                   return_value=discussions), \
+                 mock.patch.object(verify, "run_batched_verdict_call",
+                                   side_effect=fake_batched):
+                verify.main()
+        self.assertEqual(captured.get("fetch_cap"), 20)
+        self.assertIn("src/Unchanged.kt", captured.get("content_paths") or [])
 
     def test_t5_zero_open_items_makes_zero_model_calls(self):
         llm, replies, resolves = self._run_main([], "", verify_effort=None)
