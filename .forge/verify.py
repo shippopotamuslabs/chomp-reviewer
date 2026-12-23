@@ -28,7 +28,8 @@ import urllib.error
 import urllib.parse
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from openrouter_client import get_model, call_openrouter_with_tools
+from openrouter_client import (get_model, call_openrouter_with_tools,
+                               get_verify_reasoning_effort)
 import github_backend
 
 
@@ -804,6 +805,20 @@ def run_verdict_call(api_key, model, prompt, diff, changed_files):
     return response
 
 
+def run_batched_verdict_call(api_key, model, prompt, diff, changed_files,
+                             content_fetcher=None, reasoning_effort=None):
+    """The one batched verdict call for a push (CHOMP-116)."""
+    tool = FetchDiffTool(diff, changed_files, cap=VERIFY_FETCH_CALL_CAP,
+                         content_fetcher=content_fetcher)
+    response = call_openrouter_with_tools(
+        api_key, model, prompt, [FETCH_DIFF_TOOL], tool,
+        max_tool_rounds=VERIFY_FETCH_MAX_ROUNDS,
+        reasoning_effort=reasoning_effort)
+    if tool.calls:
+        print(f"  {tool.usage_summary()}", file=sys.stderr)
+    return response
+
+
 VERDICT_EVIDENCE_GUIDANCE = """- The evidence shows the finding's cited files, their conventional companions, and the files the finding names; the changed-files list names every file this PR changes. A changed file whose content is not shown must not be described as unchanged or unmodified — judge only from what is shown.
 - A value built by interpolation or concatenation from a named constant (for example "...{${SomeConstant}}") derives from that constant; it is not a hardcoded literal."""
 
@@ -942,6 +957,95 @@ def parse_verdict_response(response):
     return verdict, reason
 
 
+BATCHED_FETCH_GUIDANCE = (
+    "- Use fetch_diff to pull evidence you have not been shown. "
+    "mode=diff (default) serves the hunks of a file in the changed-file "
+    "list below. mode=content serves a file's full content at the PR "
+    "head and accepts any repo-relative path, including a cited file "
+    "this PR did not change.\n"
+    "- Before verdicting an item whose cited code's presence is in "
+    "question, fetch mode=content for the cited file. A changed file "
+    "whose content no fetch has shown must not be described as "
+    "unchanged or unmodified — judge it from fetches, never claim an "
+    "unshown file is unchanged."
+)
+
+
+def build_batched_verify_prompt(items, changed_files):
+    """Batched prompt (CHOMP-116): stable rules first, items last.
+
+    Item bodies are verbatim — never truncated (CHOMP-100).
+    """
+    manifest = ""
+    if changed_files:
+        manifest = ("\n\n## Files changed in this PR (names only)\n"
+                    + "\n".join(f"- {p}" for p in changed_files))
+    sections = "\n\n".join(
+        f"### Finding {item['id']}\n{item['body']}" for item in items)
+    return f"""You are verifying whether open code review findings have been addressed by a new diff. You will verdict every finding below in one response.
+
+## Task
+For each finding, determine whether it has been ADDRESSED by the changes on the PR head.
+
+- ADDRESSED: the cited problem is fixed — the problematic code pattern is gone, or the recommended fix has been applied.
+- NOT_ADDRESSED: the problem is still present, or you cannot determine from the evidence alone.
+- Line overlap alone is NOT sufficient — verify the semantic fix. If the finding was "missing null check" and the code touches that line without adding a null check, it is NOT_ADDRESSED.
+- The diff is net vs target: code the MR added and then removed shows NO removal hunk. A file's final state (fetch_diff mode=content) is ground truth for whether cited code still exists — absence in the final state plus the fix present elsewhere is ADDRESSED, even when the diff shows no removal.
+{VERDICT_EVIDENCE_GUIDANCE}
+{BATCHED_FETCH_GUIDANCE}
+
+## Output
+Respond with ONLY a JSON object with exactly one entry per finding ID below, echoing each ID exactly:
+{{"verdicts": [{{"id": "...", "verdict": "ADDRESSED", "reason": "brief explanation"}}]}}{manifest}
+
+## Findings to verdict
+{sections}"""
+
+
+def _strip_code_fences(text):
+    text = (text or "").strip()
+    if text.startswith("```"):
+        lines = text.split("\n")
+        if lines and lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip() == "```":
+            lines = lines[:-1]
+        text = "\n".join(lines).strip()
+    return text
+
+
+def parse_batched_verdicts(response, expected_ids):
+    """Parse batched verdicts; never raises.
+
+    Returns (found, missing) with missing in expected order. Only an
+    exact ADDRESSED counts; unknown IDs ignored; first entry wins.
+    """
+    expected = list(expected_ids)
+    try:
+        result = json.loads(_strip_code_fences(response))
+        entries = result.get("verdicts") if isinstance(result, dict) else None
+        if not isinstance(entries, list):
+            raise ValueError("verdicts is not a list")
+    except Exception:
+        return {}, expected
+    wanted = set(expected)
+    found = {}
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        entry_id = entry.get("id")
+        if entry_id is None:
+            continue
+        entry_id = str(entry_id)
+        if entry_id not in wanted or entry_id in found:
+            continue
+        verdict = ("ADDRESSED" if entry.get("verdict") == "ADDRESSED"
+                   else "NOT_ADDRESSED")
+        found[entry_id] = (verdict, entry.get("reason") or "")
+    missing = [i for i in expected if i not in found]
+    return found, missing
+
+
 def build_conformance_recheck_body(sha, results):
     """Build the single re-check summary comment.
 
@@ -982,6 +1086,61 @@ def get_rollup_body_gitlab(api_url, project_id, iid, token):
     return None
 
 
+def load_pending_conformance_criteria(platform, api_url, project_id, iid,
+                                      token, gh_api, gh_repo, gh_token):
+    """Load open conformance criteria; [] when none (fail-soft)."""
+    try:
+        if platform == "github":
+            comment = github_backend.find_marker_comment(
+                gh_api, gh_repo, iid, gh_token, "## Ticket conformance")
+            rollup_body = (comment or {}).get("body") if comment else None
+        else:
+            rollup_body = get_rollup_body_gitlab(api_url, project_id, iid, token)
+    except Exception as e:
+        print(f"  WARNING: conformance rollup fetch failed: {e}",
+              file=sys.stderr)
+        return []
+    overall, criteria = parse_conformance_criteria(rollup_body or "")
+    if overall is None:
+        print("No Ticket conformance section; skipping conformance re-check.",
+              file=sys.stderr)
+        return []
+    if overall == "no linked ticket":
+        print("No linked ticket; skipping conformance re-check.",
+              file=sys.stderr)
+        return []
+    pending = open_conformance_criteria(criteria)
+    if not pending:
+        print("No open conformance criteria; nothing to re-check.",
+              file=sys.stderr)
+    return pending
+
+
+def post_conformance_recheck(platform, api_url, project_id, iid, sha, token,
+                             gh_api, gh_repo, gh_token, results, dry_run):
+    """Post the one conformance re-check summary; True on post failure."""
+    body = build_conformance_recheck_body(sha, results)
+    if dry_run:
+        print(f"Would post conformance re-check:\n{body}", file=sys.stderr)
+        return False
+    try:
+        if platform == "github":
+            github_backend.github_request(
+                "POST", f"{gh_api}/repos/{gh_repo}/issues/{iid}/comments",
+                gh_token, data={"body": body}, fatal=False)
+        else:
+            gitlab_request(
+                "POST",
+                f"{api_url}/projects/{project_id}/merge_requests/{iid}/notes",
+                token, data={"body": body}, fatal=False)
+        print(f"Posted conformance re-check for {len(results)} criteria.",
+              file=sys.stderr)
+    except Exception as e:
+        print(f"ERROR: conformance re-check post failed: {e}", file=sys.stderr)
+        return True
+    return False
+
+
 def verify_conformance_recheck(platform, api_url, project_id, iid, sha, diff,
                                token, gh_api, gh_repo, gh_token,
                                api_key, model, dry_run):
@@ -996,29 +1155,9 @@ def verify_conformance_recheck(platform, api_url, project_id, iid, sha, diff,
     failure logs ERROR and skips that criterion; only a failed summary
     post returns True (the caller exits 1, mirroring reply_failed).
     """
-    try:
-        if platform == "github":
-            comment = github_backend.find_marker_comment(
-                gh_api, gh_repo, iid, gh_token, "## Ticket conformance")
-            rollup_body = (comment or {}).get("body") if comment else None
-        else:
-            rollup_body = get_rollup_body_gitlab(api_url, project_id, iid, token)
-    except Exception as e:
-        print(f"  WARNING: conformance rollup fetch failed: {e}", file=sys.stderr)
-        return False
-
-    overall, criteria = parse_conformance_criteria(rollup_body or "")
-    if overall is None:
-        print("No Ticket conformance section; skipping conformance re-check.",
-              file=sys.stderr)
-        return False
-    if overall == "no linked ticket":
-        print("No linked ticket; skipping conformance re-check.", file=sys.stderr)
-        return False
-    pending = open_conformance_criteria(criteria)
+    pending = load_pending_conformance_criteria(
+        platform, api_url, project_id, iid, token, gh_api, gh_repo, gh_token)
     if not pending:
-        print("No open conformance criteria; nothing to re-check.",
-              file=sys.stderr)
         return False
 
     print(f"Re-checking {len(pending)} open conformance criteria...",
@@ -1064,27 +1203,9 @@ def verify_conformance_recheck(platform, api_url, project_id, iid, sha, diff,
         print("Conformance re-check produced no verdicts; nothing to post.",
               file=sys.stderr)
         return False
-
-    body = build_conformance_recheck_body(sha, results)
-    if dry_run:
-        print(f"Would post conformance re-check:\n{body}", file=sys.stderr)
-        return False
-    try:
-        if platform == "github":
-            github_backend.github_request(
-                "POST", f"{gh_api}/repos/{gh_repo}/issues/{iid}/comments",
-                gh_token, data={"body": body}, fatal=False)
-        else:
-            gitlab_request(
-                "POST",
-                f"{api_url}/projects/{project_id}/merge_requests/{iid}/notes",
-                token, data={"body": body}, fatal=False)
-        print(f"Posted conformance re-check for {len(results)} criteria.",
-              file=sys.stderr)
-    except Exception as e:
-        print(f"ERROR: conformance re-check post failed: {e}", file=sys.stderr)
-        return True
-    return False
+    return post_conformance_recheck(
+        platform, api_url, project_id, iid, sha, token, gh_api, gh_repo,
+        gh_token, results, dry_run)
 
 
 def main():
@@ -1162,101 +1283,99 @@ def main():
 
     changed_files = [p for p, _ in split_diff_sections(diff)]
 
-    for disc in discussions:
-        disc_id = disc["id"]
-        # Evidence is assembled from the FULL body: the 4000-char prompt
-        # truncation below can amputate the Fix Focus Areas section of a
-        # long finding (the Agent Prompt repeats the description, so the
-        # citations sit near the end), which would blind the evidence to
-        # exactly the files the fix lands in (CHOMP-100).
-        full_body = disc["body"]
-        files = evidence_files(full_body, diff)
-        body = full_body
-        # Truncate body if too long (keep the finding description)
-        if len(body) > 4000:
-            body = body[:4000] + "\n...[truncated]"
+    # One batched call for all open items (CHOMP-116): findings with
+    # full bodies plus criteria as conformance:<index>.
+    pending_criteria = load_pending_conformance_criteria(
+        platform, api_url, project_id, args.iid, gitlab_token,
+        gh_api, gh_repo, gh_token)
+    items = [{"id": str(d["id"]), "body": d["body"]} for d in discussions]
+    for idx, criterion in enumerate(pending_criteria):
+        text = criterion["criterion"]
+        if criterion.get("evidence"):
+            text = f"{text} (evidence: {criterion['evidence']})"
+        items.append({"id": f"conformance:{idx}", "body": text})
 
-        evidence = select_diff_for_finding(diff, full_body)
+    found = {}
+    batched_failed = False
+    if items:
         if platform == "github":
-            final_state = build_final_state_block(
-                gh_api, gh_repo, files, args.sha, gh_token,
-                fetcher=github_backend.fetch_file_at_ref,
-            )
+            def content_fetcher(path):
+                return github_backend.fetch_file_at_ref(
+                    gh_api, gh_repo, path, args.sha, gh_token)
         else:
-            final_state = build_final_state_block(
-                api_url, project_id, files, args.sha, gitlab_token,
-            )
-        if final_state:
-            evidence = evidence + "\n\n" + final_state
-        prompt = build_verify_prompt(body, evidence,
-                                     changed_files=changed_files)
-
-        print(f"Verifying discussion {disc_id}...", file=sys.stderr)
+            def content_fetcher(path):
+                return fetch_file_at_ref(api_url, project_id, path,
+                                         args.sha, gitlab_token)
+        prompt = build_batched_verify_prompt(items, changed_files)
+        # Lazy: only a run that calls the model needs the effort.
+        effort = get_verify_reasoning_effort()
         try:
-            response = run_verdict_call(api_key, model, prompt, diff,
-                                        changed_files)
+            response = run_batched_verdict_call(
+                api_key, model, prompt, diff, changed_files,
+                content_fetcher, effort)
         except Exception as e:
-            print(f"  WARNING: LLM call failed for {disc_id}: {e}", file=sys.stderr)
-            not_addressed += 1
-            continue
+            # Parity with the old per-item handling: log, leave every
+            # item open, post nothing, and do not exit 1 for this alone.
+            batched_failed = True
+            print(f"  ERROR: batched LLM call failed: {e}",
+                  file=sys.stderr)
+        if not batched_failed:
+            found, missing = parse_batched_verdicts(
+                response, [i["id"] for i in items])
+            for missing_id in missing:
+                print(f"  WARNING: no verdict returned for {missing_id}; "
+                      "leaving it open", file=sys.stderr)
 
-        # Parse verdict
-        response = response.strip()
-        if response.startswith("```"):
-            lines = response.split("\n")
-            if lines[0].startswith("```"):
-                lines = lines[1:]
-            if lines and lines[-1].strip() == "```":
-                lines = lines[:-1]
-            response = "\n".join(lines).strip()
-
-        try:
-            result = json.loads(response)
-            verdict = result.get("verdict", "NOT_ADDRESSED")
-            reason = result.get("reason", "")
-        except json.JSONDecodeError:
-            print(f"  WARNING: Invalid JSON for {disc_id}, treating as NOT_ADDRESSED", file=sys.stderr)
-            verdict = "NOT_ADDRESSED"
-            reason = "LLM returned invalid JSON"
-
-        print(f"  Verdict: {verdict} — {reason}", file=sys.stderr)
-
-        # Post the verdict as an inline reply so it is visible on the
-        # original comment, not just in the job log. Reply while the
-        # discussion is still open, before resolving.
-        if not args.dry_run:
-            try:
-                if platform == "github":
-                    github_backend.reply_to_review_comment(
-                        gh_api, gh_repo, args.iid, gh_token, disc["comment_id"],
-                        build_verdict_reply(verdict, reason, args.sha),
-                    )
-                else:
-                    post_discussion_reply(
-                        api_url, project_id, args.iid, disc_id, gitlab_token,
-                        build_verdict_reply(verdict, reason, args.sha),
-                    )
-                print(f"  Replied to discussion {disc_id}", file=sys.stderr)
-            except Exception as e:
-                reply_failed += 1
-                print(f"  ERROR: Failed to reply to discussion {disc_id}: {e}",
-                      file=sys.stderr)
-
-        if verdict == "ADDRESSED":
-            addressed += 1
+    if batched_failed:
+        not_addressed += len(discussions)
+    else:
+        for disc in discussions:
+            disc_id = disc["id"]
+            entry = found.get(str(disc_id))
+            if entry is None:
+                not_addressed += 1
+                continue
+            verdict, reason = entry
+            print(f"  Verdict for {disc_id}: {verdict} — {reason}",
+                  file=sys.stderr)
+            # Reply while the discussion is still open, before resolving.
             if not args.dry_run:
                 try:
                     if platform == "github":
-                        github_backend.resolve_review_thread(
-                            gh_api, gh_token, disc_id)
+                        github_backend.reply_to_review_comment(
+                            gh_api, gh_repo, args.iid, gh_token,
+                            disc["comment_id"],
+                            build_verdict_reply(verdict, reason, args.sha))
                     else:
-                        resolve_discussion(api_url, project_id, args.iid, disc_id, gitlab_token)
-                    print(f"  Resolved discussion {disc_id}", file=sys.stderr)
+                        post_discussion_reply(
+                            api_url, project_id, args.iid, disc_id,
+                            gitlab_token,
+                            build_verdict_reply(verdict, reason, args.sha))
+                    print(f"  Replied to discussion {disc_id}",
+                          file=sys.stderr)
                 except Exception as e:
-                    resolve_failed += 1
-                    print(f"  ERROR: Failed to resolve discussion {disc_id}: {e}", file=sys.stderr)
-        else:
-            not_addressed += 1
+                    reply_failed += 1
+                    print(f"  ERROR: Failed to reply to discussion "
+                          f"{disc_id}: {e}", file=sys.stderr)
+            if verdict == "ADDRESSED":
+                addressed += 1
+                if not args.dry_run:
+                    try:
+                        if platform == "github":
+                            github_backend.resolve_review_thread(
+                                gh_api, gh_token, disc_id)
+                        else:
+                            resolve_discussion(api_url, project_id,
+                                               args.iid, disc_id,
+                                               gitlab_token)
+                        print(f"  Resolved discussion {disc_id}",
+                              file=sys.stderr)
+                    except Exception as e:
+                        resolve_failed += 1
+                        print(f"  ERROR: Failed to resolve discussion "
+                              f"{disc_id}: {e}", file=sys.stderr)
+            else:
+                not_addressed += 1
 
     if discussions:
         print(f"Verification complete: {addressed} addressed, {not_addressed} still open", file=sys.stderr)
@@ -1270,16 +1389,34 @@ def main():
     # now names it. Only when at least one discussion was verified — a
     # run that verified nothing must not claim a re-check happened.
     currency_failed = False
-    if discussions and not args.dry_run:
+    finding_found = any(str(d["id"]) in found for d in discussions)
+    if (discussions and finding_found and not batched_failed
+            and not args.dry_run):
         currency_failed = update_rollup_currency(
             platform, api_url, project_id, args.iid, args.sha,
             gitlab_token, gh_api, gh_repo, gh_token)
 
-    conformance_post_failed = verify_conformance_recheck(
-        platform, api_url, project_id, args.iid, args.sha, diff,
-        gitlab_token, gh_api, gh_repo, gh_token,
-        api_key, model, args.dry_run,
-    )
+    conformance_post_failed = False
+    if not batched_failed and pending_criteria:
+        results = []
+        for idx, criterion in enumerate(pending_criteria):
+            entry = found.get(f"conformance:{idx}")
+            if entry is None:
+                continue
+            verdict, reason = entry
+            print(f"  Criterion verdict: {verdict} — "
+                  f"{criterion['criterion'][:80]}", file=sys.stderr)
+            results.append({
+                "criterion": criterion["criterion"],
+                "status": criterion["status"],
+                "verdict": verdict,
+                "reason": reason,
+            })
+        if results:
+            conformance_post_failed = post_conformance_recheck(
+                platform, api_url, project_id, args.iid, args.sha,
+                gitlab_token, gh_api, gh_repo, gh_token, results,
+                args.dry_run)
     if conformance_post_failed:
         print("ERROR: conformance re-check could not be posted", file=sys.stderr)
     if reply_failed or resolve_failed or conformance_post_failed \

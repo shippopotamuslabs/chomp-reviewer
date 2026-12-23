@@ -70,14 +70,14 @@ class _FakeUrlopen:
 
 VERDICT_OK = '{"verdicts": [{"id": "d1", "verdict": "ADDRESSED", "reason": "done"}]}'
 
+
 class BatchedCallTest(unittest.TestCase):
     def _run(self, fake, fetcher=None, effort="high"):
-        tool = verify.FetchDiffTool(DIFF, CHANGED,
-                                    content_fetcher=fetcher)
+        prompt = verify.build_batched_verify_prompt(
+            [{"id": "d1", "body": "finding"}], CHANGED)
         with mock.patch.object(client.urllib.request, "urlopen", fake):
-            return client.call_openrouter_with_tools(
-                "KEY", "model", "prompt", [verify.FETCH_DIFF_TOOL], tool,
-                reasoning_effort=effort)
+            return verify.run_batched_verdict_call(
+                "KEY", "model", prompt, DIFF, CHANGED, fetcher, effort)
 
     def test_t1_added_then_removed_via_content_fetch(self):
         calls = []
@@ -89,18 +89,20 @@ class BatchedCallTest(unittest.TestCase):
         fake = _FakeUrlopen([
             _tool_call({"path": CITED, "mode": "content"}),
             _content(VERDICT_OK)])
-        response = self._run(fake, fetcher)
+        found, missing = verify.parse_batched_verdicts(
+            self._run(fake, fetcher), ["d1"])
         self.assertEqual(calls, [CITED])
         self.assertIn("CLEAN-FINAL", fake.tool_content())
-        self.assertEqual(response, VERDICT_OK)
+        self.assertEqual(found["d1"][0], "ADDRESSED")
+        self.assertEqual(missing, [])
 
     def test_t2_fix_outside_cited_file_via_diff_fetch(self):
         fake = _FakeUrlopen([
             _tool_call({"path": OTHER, "mode": "diff"}),
             _content(VERDICT_OK)])
-        response = self._run(fake)
+        found, _ = verify.parse_batched_verdicts(self._run(fake), ["d1"])
         self.assertIn("FIX-HUNK", fake.tool_content())
-        self.assertEqual(response, VERDICT_OK)
+        self.assertEqual(found["d1"][0], "ADDRESSED")
 
     def test_t6_payload_carries_verify_effort_not_default(self):
         fake = _FakeUrlopen([_content(VERDICT_OK)])
@@ -108,19 +110,6 @@ class BatchedCallTest(unittest.TestCase):
                "CHOMP_VERIFY_REASONING_EFFORT": "high"}
         with mock.patch.dict(os.environ, env, clear=True):
             self._run(fake, effort=client.get_verify_reasoning_effort())
-        payload = json.loads(fake.requests[0].data.decode())
-        self.assertEqual(payload["reasoning"]["effort"], "high")
-
-    def test_call_openrouter_payload_carries_verify_effort(self):
-        fake = _FakeUrlopen([_content(VERDICT_OK)])
-        env = {"CHOMP_REASONING_EFFORT": "low",
-               "CHOMP_VERIFY_REASONING_EFFORT": "high"}
-        with mock.patch.dict(os.environ, env, clear=True), \
-                mock.patch.object(client.urllib.request, "urlopen", fake):
-            result = client.call_openrouter(
-                "KEY", "model", "prompt",
-                reasoning_effort=client.get_verify_reasoning_effort())
-        self.assertEqual(result, VERDICT_OK)
         payload = json.loads(fake.requests[0].data.decode())
         self.assertEqual(payload["reasoning"]["effort"], "high")
 
@@ -168,6 +157,44 @@ class FetchContentToolTest(unittest.TestCase):
         bare = verify.FetchDiffTool(DIFF, CHANGED)
         self.assertTrue(bare("fetch_diff", {"path": CITED,
                                             "mode": "content"}).startswith("ERROR"))
+
+
+class ParserTest(unittest.TestCase):
+    def test_t3_missing_entry_reported_in_expected_order(self):
+        found, missing = verify.parse_batched_verdicts(
+            '{"verdicts": [{"id": "a", "verdict": "ADDRESSED", "reason": "ok"}]}',
+            ["a", "b"])
+        self.assertEqual(found["a"], ("ADDRESSED", "ok"))
+        self.assertEqual(missing, ["b"])
+
+    def test_garbage_duplicates_unknown_and_normalization(self):
+        found, missing = verify.parse_batched_verdicts("not json", ["a", "b"])
+        self.assertEqual((found, missing), ({}, ["a", "b"]))
+        resp = ('```json\n{"verdicts": ['
+                '{"id": "a", "verdict": "MAYBE", "reason": "unsure"}, '
+                '{"id": "a", "verdict": "ADDRESSED", "reason": "dup"}, '
+                '{"id": "zzz", "verdict": "ADDRESSED", "reason": "x"}, '
+                '{"id": "b", "verdict": "ADDRESSED", "reason": "yes"}]}\n```')
+        found, missing = verify.parse_batched_verdicts(resp, ["a", "b"])
+        self.assertEqual(found["a"], ("NOT_ADDRESSED", "unsure"))
+        self.assertEqual(found["b"][0], "ADDRESSED")
+        self.assertEqual(missing, [])
+
+
+class PromptShapeTest(unittest.TestCase):
+    def test_t7_rules_first_full_body_and_schema(self):
+        body = "x" * 5000 + "TAIL-MARKER"
+        prompt = verify.build_batched_verify_prompt(
+            [{"id": "d1", "body": body},
+             {"id": "conformance:0", "body": "criterion text"}], CHANGED)
+        self.assertLess(prompt.index("## Task"), prompt.index("### Finding d1"))
+        self.assertLess(prompt.index("## Output"), prompt.index("### Finding d1"))
+        self.assertLess(prompt.index(f"- {CITED}"), prompt.index("### Finding d1"))
+        self.assertIn(body, prompt)
+        self.assertIn("mode=content", prompt)
+        self.assertIn("mode=diff", prompt)
+        self.assertIn('"verdicts"', prompt)
+        self.assertIn("### Finding conformance:0", prompt)
 
 
 class EffortTest(unittest.TestCase):
@@ -222,6 +249,15 @@ class MainBatchedTest(unittest.TestCase):
                                    return_value=response) as llm:
                 verify.main()
         return llm, replies, resolves
+
+    def test_t3_one_batched_call_missing_entry_stays_open(self):
+        discussions = [{"id": "d1", "body": "finding one", "notes": []},
+                       {"id": "d2", "body": "finding two", "notes": []}]
+        resp = '{"verdicts": [{"id": "d1", "verdict": "ADDRESSED", "reason": "fixed"}]}'
+        llm, replies, resolves = self._run_main(discussions, resp)
+        self.assertEqual(llm.call_count, 1)
+        self.assertEqual(replies, ["d1"])
+        self.assertEqual(resolves, ["d1"])
 
     def test_t5_zero_open_items_makes_zero_model_calls(self):
         llm, replies, resolves = self._run_main([], "", verify_effort=None)
