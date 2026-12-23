@@ -557,15 +557,22 @@ def select_diff_for_finding(diff, finding_body):
 FETCH_DIFF_TOOL_NAME = "fetch_diff"
 FETCH_DIFF_CALL_CAP = 3
 FETCH_DIFF_MAX_ROUNDS = 6
+# Batched verify run (CHOMP-116): one call verdicts every open item,
+# so the fetch budget is larger than the per-finding cap above.
+VERIFY_FETCH_CALL_CAP = 12
+VERIFY_FETCH_MAX_ROUNDS = 8
 
 FETCH_DIFF_TOOL = {
     "type": "function",
     "function": {
         "name": FETCH_DIFF_TOOL_NAME,
         "description": (
-            "Fetch the diff hunks for one file changed in this PR, by "
-            "repo-relative path. Only files in the PR's changed-file list "
-            "can be fetched."
+            "Fetch one file by repo-relative path, in one of two modes. "
+            "mode=diff (default): the diff hunks for a file changed in "
+            "this PR; only files in the changed-file list can be fetched "
+            "this way. mode=content: the file's full content at the PR "
+            "head; any repo-relative path may be fetched this way, "
+            "including files this PR did not change."
         ),
         "parameters": {
             "type": "object",
@@ -573,8 +580,17 @@ FETCH_DIFF_TOOL = {
                 "path": {
                     "type": "string",
                     "description": (
-                        "Repo-relative path of a changed file, exactly as "
+                        "Repo-relative path. For mode=diff, exactly as "
                         "listed in the prompt's changed-file list."
+                    ),
+                },
+                "mode": {
+                    "type": "string",
+                    "enum": ["diff", "content"],
+                    "description": (
+                        "diff (default) serves changed-file hunks from "
+                        "the PR diff; content serves the file's full "
+                        "content at the PR head."
                     ),
                 },
             },
@@ -653,22 +669,24 @@ def is_plausible_path_match(query, matched, paths):
 
 
 class FetchDiffTool:
-    """The verifier's one tool: fetch_diff over the PR's changed files.
+    """fetch_diff in diff and content modes (CHOMP-116).
 
-    The closed set is enforced here, in code, not by prompt: only files
-    the current diff changes can be served, and the hunks come from that
-    same diff, so a fetch adds no network reads and always matches the
-    head being judged. Every failure is a soft error string — the model
-    may retry with a corrected name, and the verdict call completes
-    regardless (CHOMP-101).
+    Diff mode keeps the CHOMP-101 closed set (changed files only,
+    hunks from the same diff). Content mode serves a file's full
+    content at head via the injected fetcher, unrestricted by the
+    changed list. Cached per (mode, path); every call counts toward
+    the cap; every failure is a soft error string.
     """
 
-    def __init__(self, diff, changed_files, cap=FETCH_DIFF_CALL_CAP):
+    def __init__(self, diff, changed_files, cap=FETCH_DIFF_CALL_CAP,
+                 content_fetcher=None):
         self._sections = {}
         for new_path, section in split_diff_sections(diff):
             self._sections.setdefault(new_path, section)
         self._changed = list(changed_files)
         self._cap = cap
+        self._content_fetcher = content_fetcher
+        self._cache = {}
         self.calls = 0
         self.served = []
         self.fallbacks = []
@@ -683,25 +701,39 @@ class FetchDiffTool:
             return (f"ERROR: {FETCH_DIFF_TOOL_NAME} call limit "
                     f"({self._cap}) reached for this finding. Judge from "
                     "the evidence already shown.")
-        requested = (arguments or {}).get("path")
+        arguments = arguments or {}
+        mode = arguments.get("mode", "diff")
+        requested = arguments.get("path")
         if not isinstance(requested, str) or not requested.strip():
             return ("ERROR: fetch_diff needs a non-empty 'path' argument: "
                     "the repo-relative path of a changed file, as listed "
                     "in the prompt.")
         requested = requested.strip()
+        if mode == "content":
+            return self._serve_content(requested)
+        if mode != "diff":
+            return (f"ERROR: fetch_diff mode must be 'diff' or "
+                    f"'content', got {mode!r}.")
         matched = self._exact_match(requested)
         if matched is not None:
             self.served.append(matched)
-            return self._serve(matched)
+            key = ("diff", matched)
+            if key not in self._cache:
+                self._cache[key] = self._serve(matched)
+            return self._cache[key]
         ranked = rank_paths_bm25(requested, self._changed)
         if ranked and ranked[0][1] > 0 and is_plausible_path_match(
                 requested, ranked[0][0], self._changed):
             matched = ranked[0][0]
             self.served.append(matched)
             self.fallbacks.append((requested, matched))
-            return (f"[fetch_diff: no exact match for {requested!r}; "
+            text = (f"[fetch_diff: no exact match for {requested!r}; "
                     f"closest changed file is {matched!r} — showing its "
                     f"diff]\n" + self._serve(matched))
+            key = ("diff", matched)
+            if key not in self._cache:
+                self._cache[key] = text
+            return self._cache[key]
         self.misses.append(requested)
         closest = ", ".join(path for path, _ in ranked[:3]) or "(none)"
         return (f"ERROR: {requested!r} is not a file changed in this PR, "
@@ -709,6 +741,31 @@ class FetchDiffTool:
                 f"candidates: {closest}. Retry with an exact path from "
                 "the changed-file list in the prompt, or judge from the "
                 "evidence shown.")
+
+    def _serve_content(self, requested):
+        if requested.startswith("/") or ".." in requested.split("/"):
+            return (f"ERROR: {requested!r} is not a repo-relative path; "
+                    "fetch_diff mode=content needs a path inside the "
+                    "repo (no leading '/', no '..' segments).")
+        if self._content_fetcher is None:
+            return ("ERROR: fetch_diff mode=content is unavailable in "
+                    "this run (no content fetcher configured). Judge "
+                    "from the diff shown.")
+        key = ("content", requested)
+        if key in self._cache:
+            return self._cache[key]
+        status, text = self._content_fetcher(requested)
+        if status == "present":
+            self.served.append(requested)
+            result = truncate_marked(text or "", FINAL_STATE_BUDGET_CHARS)
+        elif status == "absent":
+            self.served.append(requested)
+            result = "[file absent at head]"
+        else:
+            result = (f"ERROR: file state unavailable for {requested!r} "
+                      "— judge from the diff shown.")
+        self._cache[key] = result
+        return result
 
     def _exact_match(self, requested):
         """Exact changed path, or a unique suffix (partial-path) match."""
