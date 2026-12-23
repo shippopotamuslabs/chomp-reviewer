@@ -1,17 +1,12 @@
 #!/usr/bin/env python3
-"""Regression tests for .forge/verify.py diff scoping.
+"""Regression tests for .forge/verify.py diff parsing helpers.
 
-Bug: verify passed `diff[:8000]` to the LLM, silently dropping whole files
-from large MR diffs. The LLM then verdicted NOT_ADDRESSED with
-"diff does not touch X" for fixes that were present (Stratum MR168: the
-74k-char diff's 8k window covered only app/ files, so every domain-file
-finding — fork validation, atomic reset, add-custom tiers — was reported
-unaddressed).
-
-Fix: scope the verification diff to the finding's cited files
-(`path[N-M]` Fix Focus Areas entries and `[path[LN-M]](url)` Code links),
-with an explicit marker (never a silent cut) when truncation still applies,
-and legacy head-truncation only when no files are cited.
+Bug context: verify once passed a head-truncated diff to the LLM,
+silently dropping whole files from large MRs (Stratum MR168). The
+batched verifier (CHOMP-116) now shows no hunks initially and pulls
+them via fetch_diff, so the live helpers pinned here are focus-file
+extraction (cited files feed the content-mode allowed set via
+evidence_files), diff-section splitting, and marked truncation.
 
 Run:  python3 -m unittest discover -s tests -v
 """
@@ -85,56 +80,6 @@ class SplitDiffSectionsTest(unittest.TestCase):
         self.assertTrue(sections[0][1].startswith("diff --git "))
         self.assertIn("+new", sections[0][1])
         self.assertIn("+y", sections[1][1])
-
-
-class SelectDiffForFindingTest(unittest.TestCase):
-    def _big_diff(self):
-        # Cited file sits far past char 8000, as in the MR168 74k diff.
-        filler = _section(VM, "@@ -1 +1 @@\n" + " context line\n" * 600)
-        target = _section(FORK, "@@ -22,10 +22,15 @@\n+validateMicroAgainstSource")
-        other = _section("core/domain/X.kt", "@@ -1 +1 @@\n+unrelated")
-        return "\n".join([filler, other, target])
-
-    def test_cited_file_past_truncation_is_included(self):
-        diff = self._big_diff()
-        self.assertGreater(len(diff), 8000)
-        self.assertNotIn("validateMicroAgainstSource", diff[:8000])
-        body = "High finding. Fix Focus Areas - " + FORK + "[22-33]"
-        scoped = verify.select_diff_for_finding(diff, body)
-        self.assertIn("validateMicroAgainstSource", scoped)
-        self.assertIn("diff --git a/" + FORK, scoped)
-        # Unrelated files stay out.
-        self.assertNotIn("unrelated", scoped)
-        self.assertNotIn(VM, scoped)
-
-    def test_single_directory_cited_file_past_truncation_is_included(self):
-        # FRG-48 regression (Stratum PR #33): the upload-script finding
-        # cited scripts/play-upload-internal.py, extracted no focus files,
-        # and got the 8000-char head fallback, so its fix read as absent.
-        filler = _section(VM, "@@ -1 +1 @@\n" + " context line\n" * 600)
-        target = _section(
-            "scripts/play-upload-internal.py",
-            "@@ -60,10 +60,20 @@\n+def verify_internal_release(edits, version_code, notes):")
-        diff = "\n".join([filler, target])
-        self.assertGreater(len(diff), 8000)
-        self.assertNotIn("verify_internal_release", diff[:8000])
-        body = "Medium finding. Fix Focus Areas - scripts/play-upload-internal.py[96-130]"
-        scoped = verify.select_diff_for_finding(diff, body)
-        self.assertIn("verify_internal_release", scoped)
-        self.assertIn("diff --git a/scripts/play-upload-internal.py", scoped)
-        self.assertNotIn(VM, scoped)
-
-    def test_missing_cited_file_falls_back_to_head(self):
-        diff = _section(VM, "@@ -1 +1 @@\n+vm change")
-        body = "Fix Focus Areas - missing/Nope.kt[1-2]"
-        self.assertEqual(verify.select_diff_for_finding(diff, body), diff)
-
-    def test_no_cited_files_keeps_legacy_head_truncation(self):
-        diff = "x" * 9000
-        scoped = verify.select_diff_for_finding(diff, "plain prose finding")
-        self.assertTrue(scoped.startswith("x" * 8000))
-        # Legacy fallback still marks the cut instead of failing silently.
-        self.assertIn("NOT reviewed", scoped)
 
 
 class TruncateMarkedTest(unittest.TestCase):

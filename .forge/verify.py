@@ -497,68 +497,8 @@ def fetch_file_at_ref(api_url, project_id, path, ref, token):
         return "unknown", ""
 
 
-def build_final_state_block(api_url, project_id, focus_files, ref, token, fetcher=None):
-    """Ground verdicts in the verified commit's actual file state.
-
-    The evidence diff is net vs target, so a fix that removes lines the same
-    MR added shows no removal hunk — the LLM then concludes "no removal
-    happened" for a fix that is present. The final-state block is ground
-    truth for whether cited code still exists; absence here plus a matching
-    fix is ADDRESSED even when the diff shows no removal.
-
-    fetcher overrides the file fetch (same (api_url, project, path, ref,
-    token) -> (status, text) contract); the GitHub path passes
-    github_backend.fetch_file_at_ref, whose project slot carries the repo.
-    """
-    fetch = fetcher if fetcher is not None else fetch_file_at_ref
-    blocks = []
-    for path in focus_files:
-        status, text = fetch(api_url, project_id, path, ref, token)
-        if status == "absent":
-            blocks.append(f"### {path}\n[file deleted at {ref}]")
-        elif status == "unknown":
-            blocks.append(f"### {path}\n[file state unavailable — judge from the diff]")
-        else:
-            blocks.append(f"### {path}\n{truncate_marked(text, FINAL_STATE_BUDGET_CHARS)}")
-    if not blocks:
-        return ""
-    return (
-        f"## Final file state at {ref} (ground truth for whether cited code "
-        + "still exists; net diffs hide add-then-remove within the MR)\n"
-        + "\n".join(blocks)
-    )
-
-
-def select_diff_for_finding(diff, finding_body):
-    """Scope the verification diff to the finding's cited files.
-
-    A flat head-truncation of a large MR diff drops whole files (e.g. every
-    domain file when app/ sorts first), and the LLM then verdicts
-    NOT_ADDRESSED with "diff does not touch X" for fixes that are present.
-    Scoping to the evidence files (cited, companions, prose-named — see
-    evidence_files) keeps each verdict's evidence complete.
-    Falls back to legacy head-truncation when no files are cited.
-    """
-    focus = evidence_files(finding_body, diff)
-    if focus:
-        by_path = {}
-        for new_path, section in split_diff_sections(diff):
-            by_path.setdefault(new_path, section)
-        picked = []
-        for path in focus:
-            for new_path, section in by_path.items():
-                if new_path == path or new_path.endswith("/" + path):
-                    picked.append(section)
-                    break
-        scoped = "\n".join(picked)
-        if scoped.strip():
-            return truncate_marked(scoped, DIFF_BUDGET_CHARS)
-    return truncate_marked(diff, 8000)
-
-
 FETCH_DIFF_TOOL_NAME = "fetch_diff"
 FETCH_DIFF_CALL_CAP = 3
-FETCH_DIFF_MAX_ROUNDS = 6
 # Batched verify run (CHOMP-116): one call verdicts every open item,
 # so the fetch budget is larger than the per-finding cap above.
 VERIFY_FETCH_CALL_CAP = 12
@@ -601,12 +541,6 @@ FETCH_DIFF_TOOL = {
         },
     },
 }
-
-FETCH_DIFF_GUIDANCE = (
-    "- If the verdict turns on a changed file whose hunks are not already "
-    "in the evidence above, call fetch_diff with its path from the "
-    "changed-file list instead of judging it unseen."
-)
 
 
 _PATH_TOKEN_SPLIT_RE = re.compile(r"[/._]+")
@@ -824,23 +758,6 @@ class FetchDiffTool:
                 f"misses={self.misses}")
 
 
-def run_verdict_call(api_key, model, prompt, diff, changed_files):
-    """One verdict call with the fetch_diff pressure valve (CHOMP-101).
-
-    The model starts from the assembled evidence; fetch_diff lets it
-    pull hunks for a changed file the evidence set missed. Fetch usage
-    is logged per verdict so a rising fetch rate reads as assembly
-    feedback in the job log, not anecdote.
-    """
-    tool = FetchDiffTool(diff, changed_files)
-    response = call_openrouter_with_tools(
-        api_key, model, prompt, [FETCH_DIFF_TOOL], tool,
-        max_tool_rounds=FETCH_DIFF_MAX_ROUNDS)
-    if tool.calls:
-        print(f"  {tool.usage_summary()}", file=sys.stderr)
-    return response
-
-
 def run_batched_verdict_call(api_key, model, prompt, diff, changed_files,
                              content_fetcher=None, reasoning_effort=None,
                              usage_sink=None, content_paths=None,
@@ -922,41 +839,6 @@ def log_verification_usage(usage_entries):
               f"$GITHUB_STEP_SUMMARY: {e}", file=sys.stderr)
 
 
-VERDICT_EVIDENCE_GUIDANCE = """- The evidence shows the finding's cited files, their conventional companions, and the files the finding names; the changed-files list names every file this PR changes. A changed file whose content is not shown must not be described as unchanged or unmodified — judge only from what is shown.
-- A value built by interpolation or concatenation from a named constant (for example "...{${SomeConstant}}") derives from that constant; it is not a hardcoded literal."""
-
-
-def build_verify_prompt(finding_body, diff, changed_files=None):
-    """Build the verification prompt for the LLM."""
-    manifest = ""
-    if changed_files:
-        manifest = ("\n\n## Files changed in this PR (names only)\n"
-                    + "\n".join(f"- {p}" for p in changed_files))
-    return f"""You are verifying whether a code review finding has been addressed by a new diff.
-
-## Finding (from the review discussion)
-{finding_body}
-
-## Diff under review (MR changes scoped to this finding's files)
-{diff}{manifest}
-
-## Task
-Determine if the finding has been ADDRESSED by the changes in the diff.
-
-- ADDRESSED: The diff clearly fixes the issue described in the finding. The problematic code pattern is gone, or the recommended fix has been applied.
-- NOT_ADDRESSED: The diff does not fix the issue, the issue is still present, or you cannot determine from the diff alone.
-- The diff is net vs target: code the MR added and then removed shows NO removal hunk. The final-state section is ground truth for whether cited code still exists — absence there plus the recommended fix elsewhere is ADDRESSED, even when the diff shows no removal.
-{VERDICT_EVIDENCE_GUIDANCE}
-{FETCH_DIFF_GUIDANCE}
-
-Line overlap alone is NOT sufficient — you must verify the semantic fix. For example, if the finding was "missing null check on line 42" and the diff touches line 42 but doesn't add a null check, it is NOT_ADDRESSED.
-
-Respond with ONLY a JSON object:
-{{"verdict": "ADDRESSED", "reason": "brief explanation"}}
-or
-{{"verdict": "NOT_ADDRESSED", "reason": "brief explanation"}}"""
-
-
 CONFORMANCE_OPEN_STATUSES = ("not evident", "contradicted")
 
 CONFORMANCE_CRITERION_RE = re.compile(r"^-\s*\[([^\]]+)\]\s*(.*?)\s*$")
@@ -1002,62 +884,6 @@ def open_conformance_criteria(criteria):
     """Select criteria still needing work: not evident or contradicted."""
     return [c for c in criteria
             if c.get("status", "").strip() in CONFORMANCE_OPEN_STATUSES]
-
-
-def build_conformance_prompt(criterion_text, evidence, changed_files=None):
-    """Build the re-check prompt for one conformance criterion."""
-    manifest = ""
-    if changed_files:
-        manifest = ("\n\n## Files changed in this PR (names only)\n"
-                    + "\n".join(f"- {p}" for p in changed_files))
-    return f"""You are re-checking whether a ticket conformance criterion is now addressed by new changes.
-
-## Criterion (from the review's Ticket conformance section)
-{criterion_text}
-
-## Diff under review (changes scoped to this criterion's files)
-{evidence}{manifest}
-
-## Task
-Determine if the criterion is now ADDRESSED by the changes in the evidence.
-
-- ADDRESSED: The evidence clearly shows the criterion's requirement is now met. The previously missing behavior exists, or the contradicted claim is now true of the code.
-- NOT_ADDRESSED: The requirement is still not met, the code still contradicts it, or you cannot determine this from the evidence alone.
-- The diff is net vs target: code the MR added and then removed shows NO removal hunk. The final-state section is ground truth for whether cited code still exists — absence there plus the required behavior elsewhere is ADDRESSED, even when the diff shows no removal.
-{VERDICT_EVIDENCE_GUIDANCE}
-{FETCH_DIFF_GUIDANCE}
-
-Respond with ONLY a JSON object:
-{{"verdict": "ADDRESSED", "reason": "brief explanation"}}
-or
-{{"verdict": "NOT_ADDRESSED", "reason": "brief explanation"}}"""
-
-
-def parse_verdict_response(response):
-    """Strip fences and parse an LLM verdict JSON object.
-
-    Anything unparseable is NOT_ADDRESSED (mirrors the discussion loop's
-    invalid-JSON handling); only an exact "ADDRESSED" verdict counts.
-    """
-    text = (response or "").strip()
-    if text.startswith("```"):
-        lines = text.split("\n")
-        if lines[0].startswith("```"):
-            lines = lines[1:]
-        if lines and lines[-1].strip() == "```":
-            lines = lines[:-1]
-        text = "\n".join(lines).strip()
-    try:
-        result = json.loads(text)
-        if not isinstance(result, dict):
-            raise ValueError("verdict is not a JSON object")
-        verdict = result.get("verdict", "NOT_ADDRESSED")
-        reason = result.get("reason", "")
-    except (ValueError, AttributeError):
-        return "NOT_ADDRESSED", "LLM returned invalid JSON"
-    if verdict != "ADDRESSED":
-        verdict = "NOT_ADDRESSED"
-    return verdict, reason
 
 
 BATCHED_EVIDENCE_GUIDANCE = """- No diff hunks or file contents are shown initially; only the finding bodies and the changed-file names are shown. Before verdicting an item, fetch mode=diff for a changed file the body names in prose and for a conventional companion of a cited file (the src/test counterpart of a src/main file, and vice versa) when the verdict turns on it.
@@ -1246,73 +1072,6 @@ def post_conformance_recheck(platform, api_url, project_id, iid, sha, token,
         print(f"ERROR: conformance re-check post failed: {e}", file=sys.stderr)
         return True
     return False
-
-
-def verify_conformance_recheck(platform, api_url, project_id, iid, sha, diff,
-                               token, gh_api, gh_repo, gh_token,
-                               api_key, model, dry_run):
-    """Re-evaluate open conformance criteria against the new diff.
-
-    Criteria live in the rollup comment, not in resolvable threads, so the
-    outcome is posted as ONE summary comment: a new PR conversation
-    comment on GitHub (issue comments have no replies, so replying on the
-    rollup is impossible) and a new MR note on GitLab (the rollup is an
-    individual, non-resolvable note that verify deliberately skips). The
-    rollup itself is never resolved. Fail-soft per criterion: an LLM
-    failure logs ERROR and skips that criterion; only a failed summary
-    post returns True (the caller exits 1, mirroring reply_failed).
-    """
-    pending = load_pending_conformance_criteria(
-        platform, api_url, project_id, iid, token, gh_api, gh_repo, gh_token)
-    if not pending:
-        return False
-
-    print(f"Re-checking {len(pending)} open conformance criteria...",
-          file=sys.stderr)
-    changed_files = [p for p, _ in split_diff_sections(diff)]
-    results = []
-    for criterion in pending:
-        text = criterion["criterion"]
-        if criterion.get("evidence"):
-            text = f"{text} (evidence: {criterion['evidence']})"
-        evidence = select_diff_for_finding(diff, text)
-        if platform == "github":
-            final_state = build_final_state_block(
-                gh_api, gh_repo, evidence_files(text, diff), sha, gh_token,
-                fetcher=github_backend.fetch_file_at_ref,
-            )
-        else:
-            final_state = build_final_state_block(
-                api_url, project_id, evidence_files(text, diff), sha, token,
-            )
-        if final_state:
-            evidence = evidence + "\n\n" + final_state
-        prompt = build_conformance_prompt(text, evidence,
-                                          changed_files=changed_files)
-        try:
-            response = run_verdict_call(api_key, model, prompt, diff,
-                                        changed_files)
-        except Exception as e:
-            print(f"  ERROR: conformance LLM call failed for "
-                  f"{criterion['criterion'][:80]}: {e}", file=sys.stderr)
-            continue
-        verdict, reason = parse_verdict_response(response)
-        print(f"  Criterion verdict: {verdict} — {criterion['criterion'][:80]}",
-              file=sys.stderr)
-        results.append({
-            "criterion": criterion["criterion"],
-            "status": criterion["status"],
-            "verdict": verdict,
-            "reason": reason,
-        })
-
-    if not results:
-        print("Conformance re-check produced no verdicts; nothing to post.",
-              file=sys.stderr)
-        return False
-    return post_conformance_recheck(
-        platform, api_url, project_id, iid, sha, token, gh_api, gh_repo,
-        gh_token, results, dry_run)
 
 
 def main():
