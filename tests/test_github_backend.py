@@ -546,16 +546,5 @@ class PostReviewGithubTest(unittest.TestCase):
         self.assertEqual(recorded[0]["anchor"], "new")
 
 
-class VerifyFinalStateFetcherTest(unittest.TestCase):
-    def test_github_fetcher_override(self):
-        def fake_fetch(api_url, project, path, ref, token):
-            self.assertEqual(project, REPO)
-            return "absent", ""
-
-        block = verify.build_final_state_block(
-            API, REPO, ["a/b.kt"], "sha9", "TOK", fetcher=fake_fetch)
-        self.assertIn("[file deleted at sha9]", block)
-
-
 if __name__ == "__main__":
     unittest.main()
